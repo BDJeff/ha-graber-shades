@@ -36,4 +36,4 @@ The dashboard is generated during setup. If it has no shade cards, confirm that 
 
 ## Roll back
 
-Pause any automations that address these covers. Record existing entity names and save a backup. Disable the new entry before enabling another controller. If necessary, remove the integration from HACS and restore the saved Home Assistant backup. Confirm there is a single active owner and compare positions before re-enabling automations.
+Pause any automations that address these covers. Record existing entity names and save a backup. Disable the new entry before enabling another controller. If necessary, uninstall Graber Shades from **Settings → Marketplace** and restore the saved Home Assistant backup. Confirm there is a single active owner and compare positions before re-enabling automations.
