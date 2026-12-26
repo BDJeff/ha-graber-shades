@@ -3,7 +3,15 @@
 Control compatible Graber Bluetooth shades from Home Assistant. Adjust the top and bottom rails independently, set several shades at once, and see which Bluetooth receiver is serving each motor.
 
 **Experimental community integration · 0.2.2**  
-This is an independent project. It is not affiliated with Graber, Springs Window Fashions or Home Assistant. Clean HACS installation and full standalone movement control still need end-to-end validation. Keep your existing remote available.
+This is an independent project. It is not affiliated with Graber, Springs Window Fashions or Home Assistant. Clean Marketplace installation and full standalone movement control still need end-to-end validation. Keep your existing remote available.
+
+<!-- ha-marketplace:exclude-start -->
+
+[![Open Graber Shades in your Home Assistant Marketplace](https://my.home-assistant.io/badges/marketplace_repository.svg)](https://my.home-assistant.io/redirect/marketplace_repository/?owner=BDJeff&repository=ha-graber-shades&category=integration)
+
+This opens the **Graber Shades** preview in your Home Assistant instance. Review the repository and confirm installation there. [Manual installation steps](#install-through-marketplace)
+
+<!-- ha-marketplace:exclude-end -->
 
 ![Three shade cards showing a top opening, a single rail and a split opening](docs/shade-controls.png)
 
@@ -23,17 +31,24 @@ This preview targets Home Assistant Core 2026.12 with Probatio available. Earlie
 
 Discovery can run without a cloud account. **Movement requires an authorized motor code** and explicit enrollment. This distribution contains no vendor application credentials, sign-in session, gateway token or motor codes. The optional account sign-in requires an authorized private application profile. If you have neither a profile nor motor authorizations, start with passive discovery and do not expect movement controls to work.
 
-## Install through HACS
+<!-- ha-marketplace:exclude-start -->
 
-1. Make a Home Assistant backup. Use an isolated test instance if you already have a shade controller. Never run two active controllers for the same shades.
-2. Open **HACS → ⋮ → Custom repositories**. Enter `https://github.com/BDJeff/ha-graber-shades` and choose **Integration**.
-3. Find **Graber Shades**, download the integration and restart Home Assistant.
-4. Open **Settings → Devices & services → Add integration** and search for **Graber Shades**.
-5. Leave **Guide me through discovery** selected. Leave the migration checksum empty on a fresh installation.
+## Install through Marketplace
 
-This is a custom repository. Inclusion in the default marketplace is a separate review. See [HACS custom repositories](https://www.hacs.xyz/docs/faq/custom_repositories/).
+Home Assistant Marketplace replaced HACS in 2026.11. This experimental preview is available by link and is awaiting a clean installation test.
+
+1. Back up Home Assistant. Use an isolated test instance if you already have a shade controller. Never run two active controllers for the same shades.
+2. As an administrator, use the button above or open **Settings → Marketplace → Add from link**. Paste `https://github.com/BDJeff/ha-graber-shades` and select **Add**.
+3. Connect GitHub if prompted. Choose **Integration** if asked for a type. Open **Graber Shades**, review the installation details and select **Install**.
+4. Restart Home Assistant if prompted. If setup does not open automatically, go to **Settings → Devices & services → Add integration** and search for **Graber Shades**.
+
+See [Home Assistant’s Marketplace guide](https://www.home-assistant.io/integrations/marketplace/) for help with custom repositories.
+
+<!-- ha-marketplace:exclude-end -->
 
 ## Set up your first shade
+
+Leave **Guide me through discovery** selected. Leave the migration checksum empty on a fresh installation.
 
 1. Optionally sign in once to read the cloud inventory. Leave both fields blank to rely on local discovery. If you have a supported gateway and its local connection details, select the gateway option.
 2. Review the detected Bluetooth motors. Only link a gateway record when you can confirm its corresponding motor. Similar room names are insufficient. You can leave a record unlinked.
