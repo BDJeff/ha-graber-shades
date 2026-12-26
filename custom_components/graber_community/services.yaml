@@ -1,0 +1,114 @@
+refresh:
+  name: Read a shade position
+  description: Explicit Bluetooth position read; disabled in passive mode. Never moves the motor.
+  fields:
+    shade_id:
+      required: true
+      selector:
+        text:
+import_gateway:
+  name: Import a gateway inventory snapshot
+  description: Adds gateway candidates without deleting existing or Bluetooth-only shades. Makes no gateway request or motor command.
+  fields:
+    gateway_id:
+      required: true
+      selector:
+        text:
+    snapshot:
+      required: true
+      selector:
+        object:
+link_identities:
+  name: Associate gateway and Bluetooth records
+  description: Keep the chosen stable ID and settings; refuses to discard an enrolled identity.
+  fields:
+    keep_id:
+      required: true
+      selector:
+        text:
+    other_id:
+      required: true
+      selector:
+        text:
+    confirmed:
+      required: true
+      selector:
+        boolean:
+generate_dashboard:
+  name: Generate a separate dashboard document
+  description: Returns a new document; never writes any dashboard. Telemetry-only cards by default.
+  fields:
+    controls:
+      default: false
+      selector:
+        boolean:
+group_position:
+  name: Request a rail target for a group
+  description: Requires explicit control mode and allowlisting. Returns confirmation or failure separately for each shade; never retries uncertain writes.
+  fields:
+    shade_ids:
+      required: true
+      selector:
+        object:
+    rail:
+      required: true
+      selector:
+        select:
+          options:
+            - bottom
+            - top
+    position:
+      required: true
+      selector:
+        number:
+          min: 0
+          max: 100
+          step: 1
+sample_signals:
+  name: Sample Bluetooth signal strength
+  description: Listen for fresh advertisements from all observed proxies; no GATT connection or shade movement. Returns a diagnostic matrix.
+
+request_position:
+  name: Request measured rail position
+  description: Retain an explicit rail request through safe pre-movement connection failures. Acknowledged or uncertain writes are not replayed.
+  fields:
+    rail_entity:
+      name: Rail
+      required: true
+      selector:
+        entity:
+          domain: cover
+    position:
+      name: Opening
+      required: true
+      selector:
+        number:
+          min: 0
+          max: 100
+          step: 1
+          mode: slider
+
+set_positions:
+  name: Set rail positions
+  description: Set explicit bottom and/or top percentages for each enrolled inventory ID.
+  fields:
+    targets:
+      required: true
+      selector:
+        object:
+
+run_schedule:
+  name: Run shade schedule
+  description: Submit one set of rail targets for background verification.
+  fields:
+    routine:
+      name: Routine key
+      required: true
+      selector:
+        text:
+    targets:
+      name: Rail targets
+      description: Each position accepts one rail entity_id or a nonempty list of rail entity IDs. Specify each rail once.
+      required: true
+      selector:
+        object:

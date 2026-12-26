@@ -1,0 +1,198 @@
+{
+  "title": "Graber Shades",
+  "config": {
+    "step": {
+      "user": {
+        "title": "Set up Graber Shades",
+        "description": "Use guided setup for a new home. A migration checksum skips discovery and restores your verified inventory. Control stays off until enabled.",
+        "data": {
+          "migration_digest": "Optional migration file SHA-256",
+          "guided": "Guide me through discovery"
+        }
+      },
+      "welcome": {
+        "title": "Find your shades",
+        "description": "Optionally sign in to Graber once to read your shade list. Leave both fields empty for local discovery. The application profile is required for sign-in. You can add a gateway or bridges later in Configure.",
+        "data": {
+          "username": "Graber email or username",
+          "password": "Password",
+          "gateway": "Connect a local gateway now"
+        }
+      },
+      "hub": {
+        "title": "Verify local gateway",
+        "description": "Reads inventory only. Link motor identities explicitly before control.",
+        "data": {
+          "host": "Local IPv4 address",
+          "serial": "Gateway serial",
+          "fingerprint": "SHA256 certificate fingerprint",
+          "user_uuid": "Local user ID",
+          "local_token": "Local gateway token"
+        }
+      },
+      "associate": {
+        "title": "Match a gateway shade",
+        "description": "Which Bluetooth motor belongs to {device} (ID ending in {reference})? Choose only a confirmed match. If unsure, leave it unlinked.",
+        "data": {
+          "radio": "Bluetooth motor"
+        }
+      },
+      "review": {
+        "title": "Review shades",
+        "description": "Cloud {cloud} · Bluetooth {bluetooth} · Gateway {gateway}\n\n{inventory}\n\nSelect each confirmed shade in one list. Unselected records stay available for later setup. Conflicting radio identities cannot be enrolled. Rescan refreshes Bluetooth and clears rail selections. No movement will be sent.",
+        "data": {
+          "single": "Single rail",
+          "dual": "Top and bottom rails",
+          "rescan": "Refresh Bluetooth before finishing"
+        }
+      }
+    },
+    "abort": {
+      "already_configured": "The candidate inventory manager is already configured."
+    },
+    "error": {
+      "migration_invalid": "Check the local migration file and its checksum.",
+      "profile_unavailable": "The private Graber application profile is unavailable.",
+      "sign_in_failed": "Could not verify this account and inventory. Check your login and connection. No automatic retry was made.",
+      "gateway_failed": "Could not verify the gateway or import its inventory.",
+      "invalid_rails": "Choose only one rail type per confirmed motor."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Graber Shades settings",
+        "menu_options": {
+          "settings": "Operating mode and position polling",
+          "enroll": "Enroll or edit a discovered shade",
+          "proxies": "Bluetooth proxy dashboard and signal testing",
+          "native_gateway": "Add or refresh a local gateway",
+          "network_bridge": "Add or update a network Bluetooth bridge",
+          "remove_bridge": "Remove a network Bluetooth bridge",
+          "cloud_inventory": "Import Graber cloud inventory",
+          "link_motor": "Confirm a gateway or cloud match",
+          "sign_in": "Sign in to Graber"
+        }
+      },
+      "settings": {
+        "title": "Operating mode and position polling",
+        "description": "Passive receives advertisements only. Read-only and control poll enrolled positions at the configured interval. Control also requires motor authorization and the allowlist. Leave Always validate off when HA is the only controller: a confirmed target may reuse the measured cache. Enable it when remotes or the Graber app also control the shades, so every command reads both rails first. Movement invalidates cached confirmation immediately. Do not enable control while another controller owns these motors.",
+        "data": {
+          "mode": "Operating mode",
+          "allowlist": "Shades allowed to move in control mode",
+          "position_poll_minutes": "Adaptive position polling base in minutes (default 5)",
+          "position_freshness_seconds": "Maximum confirmed position age in seconds (default 450; 0 disables cache reuse)",
+          "always_validate_position": "Always validate position before sending new commands"
+        }
+      },
+      "enroll": {
+        "title": "Choose an observed Bluetooth shade",
+        "description": "No gateway membership is required. Capability must be confirmed from the motor model or a supervised read-only inspection.",
+        "data": {
+          "shade_id": "Shade"
+        }
+      },
+      "shade": {
+        "title": "Shade inventory settings",
+        "description": "Names, capabilities and calibration are configuration, never room-specific code. Optional authorization is six bytes encoded as 12 hex characters; leave blank to keep the saved value. It is stored separately from inventory and never exported. HA area/floor assignments override these layout defaults.",
+        "data": {
+          "name": "Display name",
+          "rails": "Confirmed rail capability",
+          "enrolled": "Create rail entities",
+          "travel_seconds": "Settling time in seconds",
+          "calibration": "Calibration JSON: bottom/top raw-to-display mappings",
+          "floor": "Default floor",
+          "room": "Default room",
+          "zones": "Shade zones, separated by commas",
+          "gateway_cover": "Optional dedicated gateway bottom cover entity ID for this motor (100 = open)",
+          "motor_authorization": "Motor authorization (optional; never displayed again)",
+          "use_imported": "Use the imported authorization for this motor"
+        }
+      },
+      "proxies": {
+        "title": "Bluetooth proxies and signal-strength testing",
+        "description": "{proxy_summary}\n\nSignal testing listens for fresh advertisements; it sends no motor commands. The generated Bluetooth proxies dashboard provides the same matrix with sample age. Default interval is 5 minutes. Unknown receiver capacity remains one; only raise validated_capacity after verifying actual hardware slots. Missing samples are not evidence of a failed motor.",
+        "data": {
+          "signal_interval_minutes": "Signal-testing interval in minutes (1â€“1440)",
+          "signal_window_seconds": "Listening window in seconds (5â€“60)",
+          "receiver_capacities": "Receiver capacity table JSON (source â†’ capacity/validated_capacity)",
+          "automatic_radio_recovery": "Allow a dedicated Windows Bluetooth radio cycle after a failed proxy restart and new evidence (interrupts all Bluetooth clients)",
+          "automatic_proxy_recovery": "In control mode, restart a failing idle proxy once and verify by reading a shade",
+          "sample_now": "Collect a fresh signal sample now"
+        }
+      },
+      "native_gateway": {
+        "title": "Verify local gateway",
+        "description": "Reads inventory only. Link motor identities explicitly before control.",
+        "data": {
+          "host": "Local IPv4 address",
+          "serial": "Gateway serial",
+          "fingerprint": "SHA256 certificate fingerprint",
+          "user_uuid": "Local user ID",
+          "local_token": "Local gateway token"
+        }
+      },
+      "network_bridge": {
+        "title": "Network Bluetooth bridge",
+        "description": "Enter a local HTTPS endpoint. Verify the certificate fingerprint independently. A matching certificate updates the existing bridge. Setup checks health only. In read or control mode the bridge scans for advertised motor names.",
+        "data": {
+          "name": "Display name",
+          "host": "Private IP address or local hostname",
+          "port": "HTTPS port",
+          "fingerprint": "Certificate SHA-256 fingerprint",
+          "token": "Access token",
+          "history_source": "Previous receiver identity (only after verifying it is the same bridge)"
+        }
+      },
+      "remove_bridge": {
+        "title": "Remove bridge from this integration",
+        "data": {
+          "source": "Bridge to remove"
+        }
+      },
+      "cloud_inventory": {
+        "title": "Read account inventory",
+        "description": "Use an existing session once. Confirm motor associations before enabling control.",
+        "data": {
+          "access_token": "Account access token",
+          "application_id": "Application ID"
+        }
+      },
+      "link_motor": {
+        "title": "Link an observed motor",
+        "description": "A gateway shade may be absent from the cloud. Verify the physical motor before linking.",
+        "data": {
+          "radio": "Bluetooth motor",
+          "record": "Unlinked record",
+          "confirm": "I verified these are the same shade"
+        }
+      },
+      "sign_in": {
+        "title": "Sign in to Graber",
+        "description": "Use your Graber app credentials to import shade names and identities. Your password and session are used once. This does not authorize movement.",
+        "data": {
+          "username": "Graber email or username",
+          "password": "Password"
+        }
+      },
+      "cloud_result": {
+        "title": "Graber inventory checked",
+        "description": "Found {found} cloud shades. Matched {matched} enrolled shades. Additional cloud shades — {extra}. Enrolled shades absent from this response — {missing}."
+      }
+    },
+    "error": {
+      "invalid_inventory": "Invalid configuration. No invalid inventory was saved; check capabilities, JSON and limits.",
+      "missing_authorization": "Each movement-allowlisted shade needs separately saved motor authorization.",
+      "gateway_failed": "Could not verify the gateway or import its inventory.",
+      "network_bridge_failed": "Check the local endpoint, access token, certificate fingerprint, unique name and supported protocol.",
+      "cloud_failed": "Could not import the inventory. Check session and device identities.",
+      "sign_in_failed": "Could not verify this account and inventory. Check your login and connection. No automatic retry was made.",
+      "profile_unavailable": "The private Graber application profile is unavailable."
+    },
+    "abort": {
+      "no_candidates": "No observed Bluetooth shade candidates yet. Wait for advertisements or import observations with the offline tool.",
+      "no_bridges": "There are no configured network bridges.",
+      "check_complete": "Inventory check complete."
+    }
+  }
+}

@@ -1,0 +1,31 @@
+{
+  "domain": "graber_community",
+  "name": "Graber Shades",
+  "version": "0.2.2",
+  "config_flow": true,
+  "integration_type": "hub",
+  "iot_class": "local_polling",
+  "dependencies": [
+    "bluetooth"
+  ],
+  "requirements": [],
+  "bluetooth": [
+    {
+      "local_name": "RRBZ_*",
+      "connectable": true
+    },
+    {
+      "service_uuid": "de8a5aac-a99b-c315-0c80-60b63a869124",
+      "connectable": true
+    }
+  ],
+  "codeowners": [
+    "@BDJeff"
+  ],
+  "after_dependencies": [
+    "frontend",
+    "lovelace"
+  ],
+  "documentation": "https://github.com/BDJeff/ha-graber-shades",
+  "issue_tracker": "https://github.com/BDJeff/ha-graber-shades/issues"
+}
