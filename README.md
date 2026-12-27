@@ -5,10 +5,12 @@ Control **standard bottom-up** and **top-down/bottom-up** Graber Bluetooth shade
 - **Standard bottom-up** shades have one control for raising or lowering the bottom rail.
 - **Top-down/bottom-up** shades have independent controls for both rails. Lower the top to let daylight in while keeping the bottom closed for privacy.
 
-You can mix both types in one routine and see which receiver served each shade.
+You can mix both types in one routine. If your Bluetooth shades are also paired with a **Graber gateway over Z-Wave**, the integration can use the gateway for supported bottom-rail movements. Independent top-rail control and position verification use Bluetooth.
+
+**Tested hardware** · Testing is limited to standard bottom-up and top-down/bottom-up shades in one home with a Graber h2.1 gateway. The tested motors advertise Bluetooth names beginning with `RRBZ_`. This prefix doesn’t identify an exact model or guarantee compatibility. We haven’t tested Z-Wave-only shades. The gateway handles the Z-Wave connection.
 
 **Experimental community integration · 0.2.3**  
-This is an independent project. It is not affiliated with Graber, Springs Window Fashions or Home Assistant. Clean Marketplace installation and full standalone movement control still need end-to-end validation. Keep your existing remote available.
+This is an independent project created using ChatGPT/Codex. It is not affiliated with Graber, Springs Window Fashions or Home Assistant. Clean Marketplace installation and full standalone movement control still need end-to-end validation. Keep your existing remote available.
 
 <!-- ha-marketplace:exclude-start -->
 
@@ -129,7 +131,7 @@ A completed script can mean the request was accepted while the motors are still 
 
 ## How this project was built
 
-This integration was “vibe coded” with ChatGPT and OpenAI Codex. We used them for design, implementation, testing and troubleshooting. We’ve tested it on real shades in one home. Start in read-only mode to check your own setup.
+We “vibe coded” the integration with ChatGPT and OpenAI Codex, using them for design, implementation, testing and troubleshooting. Start in read-only mode to check your own setup.
 
 ## License and credits
 
