@@ -1,6 +1,11 @@
 # Graber Shades for Home Assistant
 
-Control compatible Graber Bluetooth shades from Home Assistant. Adjust the top and bottom rails independently, set several shades at once, and see which Bluetooth receiver is serving each motor.
+Control **standard bottom-up** and **top-down/bottom-up** Graber Bluetooth shades together in Home Assistant.
+
+- **Standard bottom-up** shades have one control for raising or lowering the bottom rail.
+- **Top-down/bottom-up** shades have independent controls for both rails. Lower the top to let daylight in while keeping the bottom closed for privacy.
+
+You can mix both types in one routine and see which receiver served each shade.
 
 **Experimental community integration · 0.2.3**  
 This is an independent project. It is not affiliated with Graber, Springs Window Fashions or Home Assistant. Clean Marketplace installation and full standalone movement control still need end-to-end validation. Keep your existing remote available.
@@ -24,6 +29,24 @@ This opens the **Graber Shades** preview in your Home Assistant instance. Review
 - Ranks available Bluetooth paths using observed performance, signal strength, capacity and recent failures. An optional local gateway can handle supported bottom-rail movements.
 - Checks positions after movement. A newer command supersedes older verification work. Failed connections can use another receiver before a command is sent.
 - Exposes signal and receiver health information, including connection history. Automatic proxy recovery is opt-in and requires compatible restart controls.
+
+## Choosing a Bluetooth receiver
+
+Start with Home Assistant’s built-in or USB Bluetooth adapter if it reaches every shade. **Test a position read.** A receiver can hear a motor’s broadcasts and still fail to connect.
+
+| Option | When to use it |
+| --- | --- |
+| [ESPHome Bluetooth Proxy for ESP32](https://esphome.io/projects/?type=bluetooth) | Place a small, always-on receiver near shades that are hard to reach. Use the installer with a supported board, add it to Home Assistant through ESPHome and check that [active connections](https://esphome.io/components/bluetooth_proxy/) are enabled. |
+| [btproxy for Windows](https://github.com/yuzi-co/btproxy) | Use an existing PC as a general ESPHome-compatible receiver for shades and other Bluetooth devices. |
+| [Graber Windows bridge](#graber-windows-bridge) | A shade-specific alternative in testing. The Windows application is not yet available for download. |
+
+If one area has frequent failures, compare successful connections in **Proxy Recovery** before and after moving a receiver. Another receiver can provide a fallback and may let more shades start moving together.
+
+### Graber Windows bridge
+
+We built this bridge after a Windows PC could hear the motors but repeatedly failed to connect through a general proxy. The bridge handles each Bluetooth operation on the PC. Home Assistant chooses the route and verifies the result. We saw better results in one installation, but radio resets and traffic also changed. A different adapter or driver may work well with btproxy.
+
+The [Home Assistant bridge client](custom_components/graber_community/transports/network.py) communicates over local HTTPS using a pinned certificate and a bearer token. The separate Windows project is still being tested. You can use the integration without it.
 
 ## Before you begin
 
@@ -53,7 +76,7 @@ Leave **Guide me through discovery** selected. Leave the migration checksum empt
 1. Optionally sign in once to read the cloud inventory. Leave both fields blank to rely on local discovery. If you have a supported gateway and its local connection details, select the gateway option.
 2. Review the detected Bluetooth motors. Only link a gateway record when you can confirm its corresponding motor. Similar room names are insufficient. You can leave a record unlinked.
 3. Pick **Single rail** or **Top and bottom rails** for each confirmed motor. If you see an unknown shade, leave it unselected. The integration starts in passive mode.
-4. In **Settings → Devices & services → Graber Shades → Configure**, choose operating settings and enable read-only mode. Confirm both positions with the shade stationary.
+4. In **Settings → Devices & services → Graber Shades → Configure**, choose operating settings and enable read-only mode. Confirm the position of each available rail while the shade is stationary.
 5. Set the shade name, placement and authorization in the enrollment options. Enable control only for verified shades. Try one small adjustment with the opening clear, then confirm the physical result before scheduling a group.
 
 See the [setup and troubleshooting guide](docs/setup.md) for required credentials, modes, verification and removal.
@@ -61,6 +84,12 @@ See the [setup and troubleshooting guide](docs/setup.md) for required credential
 ## Shade names
 
 A name you choose takes priority. Otherwise the integration prefers a nonblank Graber cloud name, then a linked gateway name, then the Bluetooth identifier. Import the cloud inventory again to pick up later cloud renames. Existing custom-looking labels from older versions are preserved when their origin is unknown. Renaming a shade does not change its rail entity IDs.
+
+## How reliable are battery readings?
+
+**Battery percentages for shades and remotes can be inaccurate or out of date.** When available, the integration displays the value reported through the Graber gateway. It does not measure the battery directly.
+
+If a shade stops responding or a remote works intermittently, check the battery or charge level even if Home Assistant shows a high percentage. Before replacing batteries based on a low reading alone, check the device itself. Treat battery alerts as a reminder to check.
 
 ## Read the Bluetooth dashboard
 
@@ -97,6 +126,10 @@ A completed script can mean the request was accepted while the motors are still 
 ## Get help
 
 [Report a reproducible issue](https://github.com/BDJeff/ha-graber-shades/issues) with the Home Assistant and integration versions, motor type, expected result and a redacted error. Do not attach backups, credentials, account responses, private addresses or raw logs.
+
+## How this project was built
+
+This integration was “vibe coded” with ChatGPT and OpenAI Codex. We used them for design, implementation, testing and troubleshooting. We’ve tested it on real shades in one home. Start in read-only mode to check your own setup.
 
 ## License and credits
 
