@@ -415,10 +415,16 @@ export class GraberCommunityProxyCard extends Base {
     const attrs = this._hass.states[this.config.entity]?.attributes || {};
     const summary = this._hass?.states?.[this.config?.entity]?.attributes?.routing_matrix;
     if (summary?.version === 1 && globalThis.customElements?.get("graber-community-routing-matrix")) {
-      const matrix = document.createElement("graber-community-routing-matrix");
-      matrix.setConfig({entity: this.config.entity});
-      matrix.hass = this._hass;
-      (this.shadowRoot || this.attachShadow({mode:"open"})).replaceChildren(matrix);
+      const root = this.shadowRoot || this.attachShadow({mode:"open"});
+      const scope = JSON.stringify([globalThis.location?.pathname, this._hass.user?.id,
+                                    this.config.entry_id, this.config.entity]);
+      if (this._matrixScope !== scope) {
+        this._matrix = document.createElement("graber-community-routing-matrix");
+        this._matrix.setConfig({entity: this.config.entity, viewKey: "graber.matrix:" + scope});
+        this._matrixScope = scope;
+      }
+      this._matrix.hass = this._hass;
+      if (this._matrix.parentNode !== root) root.replaceChildren(this._matrix);
       return;
     }
     const card = shell(this, "Bluetooth proxies");
@@ -522,8 +528,26 @@ class ShadeRouting extends HTMLElement{
  this.shadowRoot.addEventListener('click',e=>{const b=e.target.closest('button');if(!b)return;
  if(b.dataset.mode)this.mode=b.dataset.mode;
  else this.sort=this.sort===b.dataset.sort?null:b.dataset.sort;
+ this.saveView();
  const index=Array.from(this.shadowRoot.querySelectorAll('button')).indexOf(b);this.render();this.shadowRoot.querySelectorAll('button')[index]?.focus({preventScroll:true})})}
- setConfig(config){if(!config.entity) throw Error('Select a routing summary entity');this.config=config;this.update()}
+ setConfig(config){if(!config.entity) throw Error('Select a routing summary entity');this.config=config;this.restoreView();this.update()}
+ // Session storage is optional in embedded dashboards. Live updates keep the
+ // same matrix instance, even when the status sensor temporarily disappears.
+ restoreView(){
+   if(!this.config.viewKey)return;
+   try {
+     const view=JSON.parse(sessionStorage.getItem(this.config.viewKey));
+     this.mode=view?.mode==='Changes'?'Changes':'All shades';
+     this.sort=typeof view?.sort==='string'?view.sort:null;
+   } catch { /* Storage unavailable or invalid. Keep the in-memory defaults. */ }
+ }
+ saveView(){
+   if(!this.config.viewKey)return;
+   try {
+     if(this.mode==='All shades'&&this.sort===null)sessionStorage.removeItem(this.config.viewKey);
+     else sessionStorage.setItem(this.config.viewKey,JSON.stringify({mode:this.mode,sort:this.sort}));
+   } catch { /* This tab can still filter and sort without storage. */ }
+ }
  set hass(value){this.h=value;this.update()}
  loadNames(){
  const h=this.h, key=globalThis.location?.pathname?.split('/')[1];
@@ -615,3 +639,120 @@ class ShadeRouting extends HTMLElement{
 if(!customElements.get('graber-community-routing-matrix'))customElements.define('graber-community-routing-matrix',ShadeRouting);
 })();
 }
+
+// Read-only receiver health. No timers or network requests.
+export class GraberRecoveryCard extends Base {
+  setConfig(config) {
+    if (!/^sensor\.[a-z0-9_]+$/.test(config?.entity || "")) throw new Error("Select a receiver status sensor");
+    this.entity = config.entity;
+    this.previous = null;
+    if (this.state) this.render();
+  }
+  set hass(hass) {
+    this.state = hass;
+    if (this.entity) this.render();
+  }
+  getCardSize() { return 8; }
+  render() {
+    const snap = this.state.states[this.entity];
+    if (this.shadowRoot && this.previous === snap && this.devices === this.state.devices) return;
+    this.previous = snap;
+    this.devices = this.state.devices;
+    const root = this.shadowRoot || this.attachShadow({mode:"open"});
+    const labels = new Map();
+    for (const d of Object.values(this.devices || {})) {
+      for (const [type, id] of d.connections || []) {
+        if (type === "bluetooth" && id) labels.set(id.toLowerCase(), d.name_by_user || d.name);
+      }
+    }
+    const available = snap && !["unknown","unavailable"].includes(snap.state);
+    const rows = Object.entries(available ? snap.attributes.receivers || {} : {}).map(([id,r])=>{
+      const raw = labels.get(id.toLowerCase()) || r.name || id;
+      const name = raw.replace(/\s*\((?:[a-f\d]{2}:){5}[a-f\d]{2}\)$/i,"").trim() || raw;
+      return {...r, id, name};
+    });
+    const states = {quarantined:"Isolated",degraded:"Degraded",testing:"Testing",normal:"Normal"};
+    const rank = r => Object.keys(states).indexOf(r.circuit);
+    rows.sort((a,b)=>rank(a)-rank(b) || a.name.localeCompare(b.name));
+    const style = node("style", `
+      :host{display:block;color:var(--primary-text-color,#172e43);font:14px/1.4 var(--primary-font-family,system-ui);padding:clamp(6px,1.5vw,22px)}
+      *{box-sizing:border-box}
+      article{container-type:inline-size;margin:auto;max-width:1120px;background:var(--ha-card-background,var(--card-background-color,#fff));border:1px solid var(--divider-color,#dce4ec);border-radius:18px;overflow:hidden}
+      header{padding:23px 24px 20px;display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between}
+      h2{font-size:21px;letter-spacing:-.5px;margin:0}p{margin:4px 0 0}
+      p,footer,thead,.detail,small{color:var(--secondary-text-color,#526679)}
+      table{border-spacing:0;width:100%;table-layout:fixed;font-variant-numeric:tabular-nums}
+      th,td{text-align:left;padding:16px 9px;border-top:1px solid var(--divider-color,#dce4ec);overflow-wrap:anywhere}
+      thead th{background:color-mix(in srgb,currentColor 6%,transparent);font-size:13px;font-weight:600;padding-block:11px}
+      th:first-child{width:29%;padding-left:24px}th:nth-child(2){width:18%}th:nth-child(3){width:21%}th:nth-child(4){width:11%}th:nth-child(5){width:9%}
+      tbody th{font-size:15px;font-weight:600}td:last-child,thead th:last-child{text-align:right;padding-right:24px}
+      .detail{font-size:12px;display:block;font-weight:400}
+      .badge{display:inline-flex;align-items:center;gap:7px;border-radius:100px;padding:5px 10px;font-weight:600;font-size:13px;background:color-mix(in srgb,var(--dot) 12%,transparent)}
+      .badge:before{content:"";width:8px;height:8px;background:var(--dot);border-radius:50%}
+      strong{font-weight:600}.stat{display:flex;flex-wrap:wrap;gap:3px 9px;align-items:baseline}
+      .track{height:5px;border-radius:5px;background:color-mix(in srgb,currentColor 10%,transparent);max-width:150px;margin-top:7px}
+      .fill{background:var(--primary-color,#227aaa);height:100%;border-radius:5px}
+      footer{font-size:12px;padding:15px 24px;border-top:1px solid var(--divider-color,#dce4ec)}
+      small{display:none}.empty{padding:4px 24px 24px}
+      @container(max-width:799px){
+        header{padding:16px}h2{font-size:19px}p{font-size:13px}
+        table,tbody{display:block}thead{position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidden}
+        tr{display:grid;grid-template-columns:1.55fr 1fr .8fr 1fr;align-items:start;gap:12px 6px;padding:16px;border-top:1px solid var(--divider-color,#dce4ec)}
+        tbody th:first-child,td,td:last-child{padding:0;width:auto;border:0}
+        tbody th:first-child{grid-column:1/3;align-self:center}
+        td:nth-child(2){grid-column:3/5;justify-self:end;align-self:center}
+        small{display:block;font-size:12px;margin-bottom:4px}
+        .stat{gap:1px 6px}.track{margin-top:4px;width:90%}
+        footer{padding:14px 16px}
+      }
+      @container(max-width:350px){
+        tr{grid-template-columns:1fr 1fr;padding:12px}
+        tbody th:first-child,td:nth-child(2){grid-column:auto}
+        td:nth-child(4){text-align:right}
+      }
+    `);
+    const article = node("article"), header = node("header"), title = node("div");
+    title.append(node("h2","Proxy Recovery"),node("p",available ?
+      rows.length+" receivers · "+rows.filter(r=>r.circuit==="normal").length+" normal" : "Status unavailable"));
+    header.append(title); article.append(header);
+    root.replaceChildren(style,article);
+    if (!rows.length) {
+      article.append(node("div",available ? "Waiting for receiver data." : "Waiting for Home Assistant."));
+      return;
+    }
+    const table=node("table"), head=table.createTHead().insertRow(), body=table.createTBody();
+    table.setAttribute("aria-label","Bluetooth receiver health");
+    const columns=["Receiver","State","Success","Capacity","Active","Avg. link"];
+    for (const text of columns) {const h=node("th",text);h.scope="col";head.append(h);}
+    for (const r of rows) {
+      const tr=body.insertRow(), name=node("th",r.name);
+      name.scope="row"; name.title=r.name+" · "+r.id; tr.append(name);
+      if (rows.some(other=>other!==r && other.name===r.name)) {
+        const id=node("span",r.id.slice(-8));id.className="detail";name.append(id);
+      }
+      const state=Object.hasOwn(states,r.circuit)?r.circuit:"unknown";
+      const badge=node("span",states[state] || "Unknown");
+      badge.className="badge";
+      badge.style.setProperty("--dot",({normal:"#18936e",degraded:"#d48b10",quarantined:"#d04747",testing:"#3685d2"})[state] || "#8594a0");
+      tr.insertCell().append(badge);
+      const field=(i,text)=>{
+        const td=tr.insertCell(), label=node("small",columns[i]);label.setAttribute("aria-hidden","true");td.append(label);
+        if (text!=null) td.append(node("strong",String(text)));return td;
+      };
+      const success=field(2);
+      if (r.attempts>0 && Number.isInteger(r.successes)) {
+        const rate=100*r.successes/r.attempts, stat=node("div"), detail=node("span",r.successes+" / "+r.attempts);
+        stat.className="stat";detail.className="detail";
+        stat.append(node("strong",(rate===100?"100":Math.floor(rate*10)/10)+"%"),detail);
+        const track=node("div"),fill=node("div");track.className="track";fill.className="fill";
+        fill.style.width=rate+"%";track.append(fill);success.append(stat,track);
+      } else success.append(node("span","No attempts"));
+      field(3,(r.effective??"—")+" / "+(r.discovered??"—"));
+      field(4,r.active??"—");
+      field(5,Number.isFinite(r.mean_connect_seconds)?r.mean_connect_seconds.toFixed(2)+" s":"—");
+    }
+    article.append(table,node("footer","Success counts operations since startup. Capacity shows usable slots out of those reported. A dash means no measurement."));
+  }
+}
+if (globalThis.customElements && !customElements.get("graber-community-recovery-card"))
+  customElements.define("graber-community-recovery-card", GraberRecoveryCard);
