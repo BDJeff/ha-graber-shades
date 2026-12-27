@@ -1,15 +1,15 @@
 # Graber Shades for Home Assistant
 
-Control **standard bottom-up** and **top-down/bottom-up** Graber Bluetooth shades together in Home Assistant.
+Control both **standard bottom-up** and **top-down/bottom-up** Graber Bluetooth shades in Home Assistant.
 
-- **Standard bottom-up** shades have one control for raising or lowering the bottom rail.
-- **Top-down/bottom-up** shades have independent controls for both rails. Lower the top to let daylight in while keeping the bottom closed for privacy.
+- **Bottom-up** shades have one control for raising and lowering the bottom rail.
+- **Top-down/bottom-up** shades have separate top and bottom controls. For example, lower the top to let daylight in while keeping the bottom closed for privacy.
 
 You can mix both types in one routine. If your Bluetooth shades are also paired with a **Graber gateway over Z-Wave**, the integration can use the gateway for supported bottom-rail movements. Independent top-rail control and position verification use Bluetooth.
 
 **Tested hardware** · Testing is limited to standard bottom-up and top-down/bottom-up shades in one home with a Graber h2.1 gateway. The tested motors advertise Bluetooth names beginning with `RRBZ_`. This prefix doesn’t identify an exact model or guarantee compatibility. We haven’t tested Z-Wave-only shades. The gateway handles the Z-Wave connection.
 
-**Experimental community integration · 0.2.3**  
+**Experimental community integration · 0.2.4**  
 This is an independent project created using ChatGPT/Codex. It is not affiliated with Graber, Springs Window Fashions or Home Assistant. Clean Marketplace installation and full standalone movement control still need end-to-end validation. Keep your existing remote available.
 
 <!-- ha-marketplace:exclude-start -->
@@ -32,23 +32,16 @@ This opens the **Graber Shades** preview in your Home Assistant instance. Review
 - Checks positions after movement. A newer command supersedes older verification work. Failed connections can use another receiver before a command is sent.
 - Exposes signal and receiver health information, including connection history. Automatic proxy recovery is opt-in and requires compatible restart controls.
 
-## Choosing a Bluetooth receiver
+## Bluetooth coverage
 
-Start with Home Assistant’s built-in or USB Bluetooth adapter if it reaches every shade. **Test a position read.** A receiver can hear a motor’s broadcasts and still fail to connect.
+Start with a receiver that can **connect** to a shade. A signal reading tells you the motor can be heard. A successful position read tells you the receiver can talk to it.
 
-| Option | When to use it |
-| --- | --- |
-| [ESPHome Bluetooth Proxy for ESP32](https://esphome.io/projects/?type=bluetooth) | Place a small, always-on receiver near shades that are hard to reach. Use the installer with a supported board, add it to Home Assistant through ESPHome and check that [active connections](https://esphome.io/components/bluetooth_proxy/) are enabled. |
-| [btproxy for Windows](https://github.com/yuzi-co/btproxy) | Use an existing PC as a general ESPHome-compatible receiver for shades and other Bluetooth devices. |
-| [Graber Windows bridge](#graber-windows-bridge) | A shade-specific alternative in testing. The Windows application is not yet available for download. |
+1. If Home Assistant’s own adapter reaches every shade, no proxy is required.
+2. To extend coverage, use the [ESPHome Bluetooth Proxy installer](https://esphome.io/projects/?type=bluetooth). Connect a supported ESP32 board by USB, choose **Bluetooth Proxy**, follow the installation steps and add the discovered device to Home Assistant through ESPHome. The proxy must support [active Bluetooth connections](https://esphome.io/components/bluetooth_proxy/).
+3. Put the receiver near the shades it needs to reach. In **Status**, compare signal levels. Confirm a position read and check **Proxy Recovery** for successful connections. An additional receiver can provide another path or let multiple shades start together.
+4. On an always-on Windows PC, [btproxy](https://github.com/yuzi-co/btproxy) offers a general ESPHome-compatible proxy. We also developed a [Windows bridge for Graber shades](docs/windows-bridge.md) that performs motor operations locally. It helped in our installation when a PC could hear the motors but struggled to connect. The bridge software is not yet published. The linked guide explains the tradeoffs and documents the interface.
 
-If one area has frequent failures, compare successful connections in **Proxy Recovery** before and after moving a receiver. Another receiver can provide a fallback and may let more shades start moving together.
-
-### Graber Windows bridge
-
-We built this bridge after a Windows PC could hear the motors but repeatedly failed to connect through a general proxy. The bridge handles each Bluetooth operation on the PC. Home Assistant chooses the route and verifies the result. We saw better results in one installation, but radio resets and traffic also changed. A different adapter or driver may work well with btproxy.
-
-The [Home Assistant bridge client](custom_components/graber_community/transports/network.py) communicates over local HTTPS using a pinned certificate and a bearer token. The separate Windows project is still being tested. You can use the integration without it.
+The integration learns from actual attempts. The strongest signal may belong to a busy receiver or one that has recently failed. There is no need to assign rooms to specific proxies.
 
 ## Before you begin
 
@@ -93,13 +86,19 @@ A name you choose takes priority. Otherwise the integration prefers a nonblank G
 
 If a shade stops responding or a remote works intermittently, check the battery or charge level even if Home Assistant shows a high percentage. Before replacing batteries based on a low reading alone, check the device itself. Treat battery alerts as a reminder to check.
 
-## Read the Bluetooth dashboard
+## Read the Status tab
 
 ![Routing matrix showing a gateway choice, three Bluetooth receivers and previous commands](docs/bluetooth-status.png)
 
 *Fictional measurements rendered with the bundled routing card.*
 
 The outlined signal is the strongest recent sample. **Next Command** is the predicted path and may differ because connections can fail even with a strong signal. **Last Command** appears when a prior selection differs. A dash means there is no recent measurement. **Proxy Recovery** shows receiver status. Check capacity and successful connections before considering a restart.
+
+## Choose how to check positions
+
+Open **Graber Shades → Options**. Turn on **Only Home Assistant moves my shades** if all your controls go through Home Assistant. A clean, confirmed position can then be reused without a time limit. Background checks continue. Movement, uncertainty and recovery still require verification.
+
+If you also use a remote or another app directly, leave the switch off. Choose the shortest and longest polling intervals and how long to keep a confirmed position. See [settings and upgrade notes](docs/setup.md#dashboard-options) for details. **Advanced settings** contains routing, diagnostics and receiver controls. **Proxy Recovery** shows status.
 
 ## Automate a morning opening
 
@@ -125,13 +124,19 @@ mode: single
 
 A completed script can mean the request was accepted while the motors are still moving. Wait for the measured positions and check Home Assistant notifications before retrying.
 
+## Proxy Recovery
+
+![Example receiver status with signal-independent connection results and capacity](docs/proxy-recovery.png)
+
+Receivers that need attention appear first. Success counts include reads and movement requests since the integration started. **No attempts** means there is no sample yet. **Avg. link** is the mean time to connect when available. A dash means that receiver did not report a timing. [See the phone layout](docs/proxy-recovery-phone.png).
+
+## How this was built
+
+This project was “vibe coded” with ChatGPT and OpenAI Codex. AI assisted with design, implementation, tests and troubleshooting. The integration has been exercised on real shades in one home. Hardware and network conditions vary. Start in read-only mode and verify positions before enabling movement.
+
 ## Get help
 
 [Report a reproducible issue](https://github.com/BDJeff/ha-graber-shades/issues) with the Home Assistant and integration versions, motor type, expected result and a redacted error. Do not attach backups, credentials, account responses, private addresses or raw logs.
-
-## How this project was built
-
-We “vibe coded” the integration with ChatGPT and OpenAI Codex, using them for design, implementation, testing and troubleshooting. Start in read-only mode to check your own setup.
 
 ## License and credits
 

@@ -25,7 +25,6 @@ from .protocol import VerificationPending, DeliveryUncertain, NotConfirmed, Safe
 from .live import Admission, Settings
 from .allocation import MovementAllocator, options as movement_options, faster_free
 from .receiver_history import receiver_snapshot, restore_receivers
-from .read_shadow import ReadShadow
 from .receiver_capacity import AdaptiveSlots as PrioritySlots
 from .receiver_policy import ReceiverBusy, ReceiverDeferred, ReceiverPolicy
 from .command_history import record_successful_command
@@ -88,7 +87,6 @@ class RoutedTransport:
         self.policy = ReceiverPolicy(clock=clock, signal_interval=self.signals.interval)
         self.queues, self.statistics = {}, {}
         self._saved_limits = {}
-        self.read_shadow = ReadShadow()
         self.moving = set()
         self.cooldowns = self.policy.cooldowns
         self.observations_changed = observations_changed
@@ -145,15 +143,10 @@ class RoutedTransport:
         return candidates
 
     def receiver_snapshot(self, wall):
-        data = receiver_snapshot(self, wall)
-        if self.read_shadow.samples:
-            data["read_shadow"] = self.read_shadow.snapshot(wall)
-        return data
+        return receiver_snapshot(self, wall)
 
     def restore_receivers(self, saved, wall, motors, startup=None):
         restore_receivers(self, saved, wall, motors, startup)
-        if isinstance(saved, dict) and saved.get("version") == 1:
-            self.read_shadow.restore(saved.get("read_shadow"), wall)
 
     def _gate(self, path):
         source = path['source']
@@ -525,7 +518,6 @@ class RoutedTransport:
                                 session.allow_top_continuation = "top" in path.get("move_rails", ("bottom", "top"))
                                 session.release_on_demand = lambda delay, sleep: self._release_on_demand(slots, delay, sleep)
                             if operation == "read" and isinstance(session, GattSession):
-                                session.read_shadow = (self.read_shadow, source, self.clock)
                                 if _full_open is not None:
                                     result = await session.read_full_open(_full_open)
                                 elif _endpoint is not None:

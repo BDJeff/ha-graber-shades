@@ -78,7 +78,6 @@ def prepare_transfer(rails, inventory, history, now, *, aliases=None):
     breaker = history.get("breaker",{})
     out["breaker"] = {"samples":[[t,source(s),mapping[m],ok] for t,s,m,ok in breaker.get("samples",[]) if m in mapping],
                           "incidents":{source(k):deepcopy(v) for k,v in breaker.get("incidents",{}).items()}}
-    out["read_shadow"] = [[t,r,d,ok] for t,r,d,ok in history.get("read_shadow",[])]
     travel = TravelHistory()
     travel.restore({mapping[k]:v for k,v in history.get("travel",{}).items() if k in mapping},enrolled,now)
     out["travel"] = travel.rows

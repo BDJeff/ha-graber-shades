@@ -94,7 +94,7 @@ def generate(inventory, entity_map, *, metadata=None, controls=False, status_ent
 
 def bluetooth_view(card):
     """One final panel, independent of the hardware providing its data."""
-    return {"title": "Bluetooth Status", "path": "bluetooth", "icon": "mdi:bluetooth",
+    return {"title": "Status", "path": "bluetooth",
             "type": "panel", "cards": [card]}
 
 

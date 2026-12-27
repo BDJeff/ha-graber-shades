@@ -12,7 +12,6 @@ import time
 from functools import wraps
 
 from .inventory import validate
-from .movement_shadow import RuntimeShadow
 from .commands import validate_requests
 from .alert_recovery import FailedRails
 from .progress_alert import Progress
@@ -75,7 +74,6 @@ class ShadeController:
         self.background = {}
         self.alerts = FailedRails()
         self.background_verification = background_verification
-        self.movement_shadow = RuntimeShadow()
         self.receipts = {}
         self.followups = {}
         self.writing_corrections = set()
@@ -232,10 +230,6 @@ class ShadeController:
             state["confirmed_command"] = (target[0],target[1],state["measurement_revision"])
         state["pending"] = not confirmed
         gate = self.alert_progress.get(sid)
-        try:
-            self.movement_shadow.sample(self,sid,generation)
-        except Exception:
-            self.movement_shadow.pending.pop(sid,None)
         if gate and confirmed:
             gate.observe(positions, now, self.clock(), fresh=self.position_is_fresh(sid))
         if not state["pending"]:
@@ -613,10 +607,6 @@ class ShadeController:
                 raise PermissionError("Correction superseded")
             if recovery and not fast and (not intent.current(token) or not self.position_is_fresh(sid)):
                 return self.states.get(sid, {})
-            try:
-                self.movement_shadow.start(self,sid,rail,target,token,recovery,next_top is not None)
-            except Exception:
-                self.movement_shadow.pending.pop(sid,None)
             motion = None if recovery else VerifiedCorrection(intent, token, shade["travel_seconds"], shade["rails"] == "dual")
             state = self.states.setdefault(sid, {})
             if (

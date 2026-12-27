@@ -90,5 +90,5 @@ async def bootstrap(hass,entry):
     if hist is None:
         await observations.async_save(doc["observations"])
     if "position_reuse_seconds" in doc and prior is None:
-        await tuning.async_save(settings.data)
+        await tuning.async_save(dict(settings.data, trial=None))
     await marker.async_save({"digest":digest})
