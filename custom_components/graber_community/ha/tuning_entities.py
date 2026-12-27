@@ -17,14 +17,14 @@ class TuningEntity:
         label = label.replace("_"," ")
         label = {"connections":"connection ceiling", "transactions":"transaction ceiling",
                  "allow_recovery":"permit automatic recovery", "extra_attempts":"extra safe attempts",
-                 "trial_hours":"trial hours for next change"}.get(key.split("/")[-1],label)
+                 "ha_only":"Home Assistant is the only controller"}.get(key.split("/")[-1],label)
         if key == "position_reuse_seconds":
             label = "position reuse seconds (-1 unlimited, 0 default)"
         if src:
             label = manager.controls.sources[src]+" "+label
         self._attr_name = "Graber "+label
         if kind(key) == "number":
-            spec = (0,168,0) if key=="trial_hours" else (PROXY if src else SYSTEM)[key.split("/")[-1]]
+            spec = (PROXY if src else SYSTEM)[key.split("/")[-1]]
             self._attr_native_min_value, self._attr_native_max_value = spec[:2]
             self._attr_native_step = 1
 
@@ -34,8 +34,6 @@ class TuningEntity:
 
     @property
     def native_value(self):
-        if self.key == "trial_hours":
-            return self.manager.controls.hours
         return self.manager.settings.get(self.key)
 
     @property
