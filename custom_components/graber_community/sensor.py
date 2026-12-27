@@ -94,7 +94,7 @@ class ProxyStatus(InventoryCount):
 
 
 class TuningStatus(InventoryCount):
-    _unrecorded_attributes = frozenset({"receivers","trial","recent_changes","previous_trial"})
+    _unrecorded_attributes = frozenset({"receivers","recent_changes"})
 
     async def async_added_to_hass(self):
         self.async_on_remove(async_dispatcher_connect(
@@ -109,7 +109,7 @@ class TuningStatus(InventoryCount):
 
     @property
     def native_value(self):
-        return "trial" if self.manager.settings.data["trial"] else "normal"
+        return "normal"
 
     @property
     def extra_state_attributes(self):

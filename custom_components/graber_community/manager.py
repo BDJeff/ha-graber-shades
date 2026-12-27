@@ -448,8 +448,6 @@ class Manager:
         self.stopping = True
         if hasattr(self,"schedules"):
             await self.schedules.stop()
-        if self.controls.handle:
-            self.controls.handle.cancel()
         if self.runtime.goals:
             await self.runtime.goals.stop()
         await self.router.stop()
@@ -535,36 +533,17 @@ class Manager:
             controls=controls,
             status_entity=status_entity, entry_id=self.entry.entry_id,
         )
-        from .ha.tuning import keys, kind
-        cards = [{"type":"markdown", "content":
-            "Set **Trial hours** before one change. Zero saves permanently. "
-            "Zero limits use automatic capacity and timeout. −1 extra attempts uses all safe alternatives. "
-            "Recovery requires installation permission. Refresh the generated view after adding proxies."}]
-        groups = {}
-        for key in keys(self):
-            eid = registry.async_get_entity_id(kind(key), DOMAIN, f"{self.entry.entry_id}:tuning:{key}")
-            if eid:
-                groups.setdefault(key.rpartition("/")[0], []).append(eid)
-        for src, entities in groups.items():
-            cards.append({"type":"entities","title":self.controls.sources.get(src,"Live settings"),
-                          "show_header_toggle":False,"entities":entities})
-        status = registry.async_get_entity_id("sensor", DOMAIN, f"{self.entry.entry_id}:tuning_status")
-        if status:
-            cards.append({"type":"entities","entities":[status]})
-            cards.append({"type":"markdown","content":
-                "{% set t = state_attr('" + status + "', 'trial') %}"
-                "{% if t %}**Active trial** {{ t.key | e }} until {{ t.until | timestamp_local }}{% endif %}"
-                "{% set p = state_attr('" + status + "', 'previous_trial') %}"
-                "{% if p and p.comparison %}\n**Prior session baseline / trial** "
-                "{{ p.comparison.before.success_percent }}% / {{ p.comparison.during.success_percent }}% "
-                "({{ p.comparison.before.attempts }} / {{ p.comparison.during.attempts }} attempts)"
-                "{% elif p %}\nTrial interrupted. Comparison unavailable.{% endif %}"})
-            cards.append({"type":"markdown","content":
-                "{% set rows = state_attr('" + status + "', 'receivers') or {} %}"+
-                "\n| Proxy | Circuit | Capacity | Active | Successes / attempts | Mean link (s) |\n|---|---|---|---|---|---|"+
-                "{% for r in rows.values() %}\n| {{ r.name | e }} | {{ r.circuit }} | {{ r.effective }} / {{ r.discovered or '—' }} | {{ r.active }} | {{ r.successes }} / {{ r.attempts }} | {{ r.mean_connect_seconds or '—' }} |{% endfor %}"})
-        doc["views"].append({"title":"Proxy Recovery","path":"recovery","type":"masonry",
-                             "icon":"mdi:bluetooth-connect","cards":cards})
+        from .ha.options_dashboard import options_views
+
+        def lookup(platform, suffix):
+            return registry.async_get_entity_id(platform, DOMAIN, f"{self.entry.entry_id}:{suffix}")
+
+        doc["views"].extend(options_views(self, lookup))
+        status = lookup("sensor", "tuning_status")
+        recovery_card = ({"type": "custom:graber-community-recovery-card", "entity": status}
+                         if status else {"type": "markdown", "content": "Receiver status is unavailable."})
+        doc["views"].append({"title": "Proxy Recovery", "path": "recovery",
+                             "type": "panel", "cards": [recovery_card]})
         # A response only: this service does not save/replace any dashboard.
         if saved and any(isinstance(v, dict) and v.get("graber_floor")
                          for v in saved.get("views", [])):
