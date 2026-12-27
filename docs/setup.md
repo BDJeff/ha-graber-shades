@@ -24,6 +24,20 @@ Open **Settings → Devices & services** and use **Configure** on the Graber Sha
 
 The dashboard is generated during setup. If it has no shade cards, confirm that you enrolled the correct motors and that their cover entities exist. Assign the devices to rooms and floors. Reload your browser after an upgrade if a card is missing. Do not manually register a second copy of the card.
 
+## Dashboard options
+
+Changes take effect without restarting Home Assistant. The generated Options tab uses your existing settings and the receiver list discovered by the integration.
+
+- **Only Home Assistant moves my shades** enables unlimited reuse of clean positions when the target already matches. Leave it off if another controller can move the shade directly. Switching it off restores the previous finite duration or the integration default. A required fresh check takes priority over this option.
+- **Position checks** appear with the switch off. Set the shortest and longest background intervals in seconds. For example, 300 and 3600 let checks slow from five minutes to an hour when positions stay stable. Set both to the same interval for a fixed baseline. Pending activity and failures can trigger additional checks.
+- **Keep positions** controls how long an unchanged measurement can skip a redundant command. Zero uses the configured freshness interval. This setting does not establish successful movement or change the freshness requirement for recovery.
+- **Advanced settings** contains gateway use, transaction limits, connection timeout, safe alternatives, signal sampling, cooldown, recovery timing, logging and per-receiver overrides. Automatic recovery requires separate permission under Configure. Restoring defaults clears all live overrides after confirmation.
+- **Proxy Recovery** remains the last tab. It shows connection results and capacity. Receiver controls are now under Advanced settings.
+
+### Upgrading from 0.2.2 or 0.2.3
+
+Permanent settings and learned routing history are retained. Temporary trials end on upgrade and the permanent values apply. Remove references to the old trial duration and end-trial controls in personal automations. Older Home Assistant entity registries may retain unavailable entries for these retired controls. Save a backup before upgrading. Use a clean replacement of the integration folder to avoid leaving obsolete Python files in place.
+
 ## Common symptoms
 
 **A shade appears twice.** Check the identifiers and sources before linking. A gateway-only record has no confirmed radio association. Leave uncertain matches separate. Do not merge two physical motors to remove a duplicate.
