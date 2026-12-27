@@ -162,7 +162,6 @@ class GattSession:
         self.raw_positions = {}
         self.phase = "session"
         self.rail_seconds = {}
-        self.read_shadow = None
         self.precheck_seconds = 0.
         self.precheck_failed = False
         self.release_on_demand = None
@@ -204,35 +203,15 @@ class GattSession:
         for rail in rails:
             part = self._part(rail, POSITION[rail], "read")
             self.phase = "read_" + rail
-            # Predict before the second GATT read. An observer error must
-            # never affect the transaction or replace its original error.
-            observation = None
-            if self.read_shadow and len(self.rail_seconds) == 1 and rail not in self.rail_seconds:
-                try:
-                    shadow, source, clock = self.read_shadow
-                    first, duration = next(iter(self.rail_seconds.items()))
-                    observation = (first, duration, shadow.predict(first, duration, clock()))
-                except Exception:
-                    pass
             start = time.monotonic()
-            failed = None
             try:
                 payload = await self.client.read_gatt_char(part)
-                if len(payload) == 1 and payload[0] <= 100:
-                    failed = False
             except Exception:
-                failed = True
                 if not self.write_started:
                     self.precheck_failed = True
                 raise
             finally:
                 self.rail_seconds[rail] = time.monotonic() - start
-                if observation is not None and failed is not None:
-                    try:
-                        first, duration, prediction = observation
-                        shadow.record(clock(), first, duration, failed, prediction, self.shade["id"], source)
-                    except Exception:
-                        pass
             if len(payload) != 1 or payload[0] > 100:
                 raise ValueError("Invalid measured rail position")
             value = payload[0] if rail == "bottom" else 100 - payload[0]

@@ -143,8 +143,6 @@ class ReceiverPolicy:
         self.breaker.observe(source, shade, event)
         if event.get("setup_failure"):
             self.breaker.setup_miss(source, shade, now)
-        if getattr(self,"observer",None) is not None:
-            self.observer.record(source,shade,event)
         if ok:
             getattr(self, "_deferred_checks", {}).pop(source, None)
             self.cooldowns.pop(key, None)

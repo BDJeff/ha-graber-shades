@@ -41,54 +41,63 @@ class Settings:
         self.clock = clock
         self.defaults = dict(poll_min_seconds=poll, poll_max_seconds=max(poll, 3600),
                              signal_seconds=signal)
-        self.data = {"values": {}, "trial": None, "history": []}
+        self.data = {"values": {}, "history": []}
+
+    def load(self, saved):
+        # A former timed override was never a permanent preference.
+        values = dict(saved["values"])
+        history = [e for e in saved.get("history", []) if not e.get("hours")
+                   and e.get("key") != "end_trial"][-50:]
+        candidate = dict(values=values, history=history)
+        if "previous_reuse" in saved:
+            candidate["previous_reuse"] = saved["previous_reuse"]
+        self._validate(candidate)
+        self.data = candidate
 
     def get(self, key):
-        trial = self.data["trial"]
-        if trial and trial["key"] == key and self.clock() < trial["until"]:
-            return trial["value"]
+        if key == "ha_only":
+            return self.get("position_reuse_seconds") == -1
         spec = (PROXY if "/" in key else SYSTEM)[key.rsplit("/", 1)[-1]]
         default = spec[2] if isinstance(spec, tuple) else spec
         return self.data["values"].get(key, self.defaults.get(key, default))
 
-    def validate(self):
-        for key, value in self.data["values"].items():
+    def _validate(self, data):
+        values = data["values"]
+        for key, value in values.items():
             check(key, value)
-        if self.data["trial"]:
-            t = self.data["trial"]
-            check(t["key"], t["value"])
-            if not 0 < t["until"] - t["start"] <= 168 * 3600:
-                raise ValueError("Invalid expiry")
-        if self.get("poll_min_seconds") > self.get("poll_max_seconds"):
+        previous = data.get("previous_reuse", 0)
+        check("position_reuse_seconds", previous)
+        if previous < 0:
+            raise ValueError("Invalid previous cache duration")
+        if (values.get("poll_min_seconds", self.defaults["poll_min_seconds"]) >
+                values.get("poll_max_seconds", self.defaults["poll_max_seconds"])):
             raise ValueError("Minimum exceeds maximum polling interval")
 
-    def change(self, key, value=None, hours=0):
-        if type(hours) is not int or not 0 <= hours <= 168:
-            raise ValueError("Invalid duration")
-        now = self.clock()
-        previous = self.data
-        self.data = deepcopy(previous)
-        try:
-            t = self.data["trial"]
-            if key in ("restore_defaults", "end_trial"):
-                self.data["trial"] = None
-                if key == "restore_defaults":
-                    self.data["values"].clear()
-            else:
-                check(key, value)
-                if t:
-                    raise ValueError("End the current experiment first")
-                if hours:
-                    self.data["trial"] = dict(key=key, value=value, start=now,
-                                              until=now+hours*3600)
-                else:
-                    self.data["values"][key] = value
-            self.validate()
-            event = dict(at=now, key=key, value=value, hours=hours)
-            self.data["history"] = (self.data["history"] + [event])[-50:]
-        except Exception:
-            self.data = previous
-            raise
+    def change(self, key, value=None):
+        updated = deepcopy(self.data)
+        values = updated["values"]
+        if key == "restore_defaults":
+            values.clear()
+            updated.pop("previous_reuse", None)
+        else:
+            if key == "ha_only":
+                if type(value) is not bool:
+                    raise ValueError("Expected a boolean")
+                if value == self.get(key):
+                    return
+                key = "position_reuse_seconds"
+                value = -1 if value else updated.get("previous_reuse", 0)
+            check(key, value)
+            if key == "position_reuse_seconds":
+                if value == -1 and self.get(key) >= 0:
+                    updated["previous_reuse"] = self.get(key)
+                elif value >= 0:
+                    updated.pop("previous_reuse", None)
+            values[key] = value
+        self._validate(updated)
+        event = dict(at=self.clock(), key=key, value=value)
+        updated["history"] = (updated["history"] + [event])[-50:]
+        self.data = updated
 
 
 class Admission:
