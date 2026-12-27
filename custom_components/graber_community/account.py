@@ -3,7 +3,7 @@ from copy import deepcopy
 import asyncio
 import re
 import uuid
-from .core.inventory import validate, identity, _new, peripheral_code
+from .core.inventory import apply_name, validate, identity, _new, peripheral_code
 
 URL = "https://api-cloud.ezlo.com/v1/request"
 
@@ -53,10 +53,9 @@ def import_cloud(doc, records, now):
             sid = identity("motor",peripheral)
             if sid in out["shades"]:
                 raise ValueError("Conflicting motor identity")
-            item = _new(sid, str(record.get("name") or peripheral), peripheral=peripheral)
+            item = _new(sid, peripheral, peripheral=peripheral)
             out["shades"][sid] = item
-        if not item["enrolled"] and item["name"].upper() == peripheral and record.get("name"):
-            item["name"] = str(record["name"])
+        apply_name(item, record.get("name"), "cloud")
         item["sources"][source] = {"seen_at":now,"rssi":None}
         pin = meta.get("devicePinCodeID")
         if isinstance(pin,str) and re.fullmatch("[a-fA-F0-9]{12}",pin):

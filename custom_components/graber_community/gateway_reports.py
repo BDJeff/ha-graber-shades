@@ -21,7 +21,9 @@ class Report(CoordinatorEntity, SensorEntity):
             self.entity_id=manager.sensor_bindings[key]
         sid=next((i for i,s in manager.inventory["shades"].items()
                   if row["reference"] in s["gateway_ids"]),None)
-        self._attr_device_info={"identifiers":{(DOMAIN,sid or row["reference"])},"name":row["name"]}
+        # Gateway telemetry shares the enrolled cover device. Keep its display name.
+        name = manager.inventory["shades"][sid]["name"] if sid else row["name"]
+        self._attr_device_info={"identifiers":{(DOMAIN,sid or row["reference"])},"name":name}
         if row["kind"]=="battery":
             self._attr_device_class=SensorDeviceClass.BATTERY
             self._attr_name="Battery"

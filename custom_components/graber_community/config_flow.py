@@ -460,6 +460,8 @@ class GraberOptions(config_entries.OptionsFlow):
                     changed = doc["shades"][self.shade_id]
                     if user_input["enrolled"] and not changed["enrolled"] and self.shade_id not in radio_choices(doc):
                         raise ValueError("Ambiguous radio identity")
+                    if user_input["name"].strip() != changed["name"]:
+                        changed["name_source"] = "manual"
                     changed.update(
                         name=user_input["name"].strip(),
                         rails=user_input["rails"],
