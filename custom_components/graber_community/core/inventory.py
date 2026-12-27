@@ -1,7 +1,7 @@
 """Persistent identity and conservative, gateway-independent discovery.
 
-Discovery adds evidence, never authorizes a motor, deletes a device, renames an
-enrolled shade, or guesses that two equally named devices are the same motor.
+Discovery adds evidence, never authorizes a motor, deletes a device, overwrites a
+manual name, or guesses that two equally named devices are the same motor.
 Secrets belong to the integration's private config entry, not this document.
 """
 
@@ -89,7 +89,7 @@ def validate(doc):
         "sources",
     }
     for sid, shade in doc["shades"].items():
-        if not isinstance(shade, dict) or set(shade) != required or shade["id"] != sid:
+        if not isinstance(shade, dict) or set(shade) - {"name_source"} != required or shade["id"] != sid:
             raise ValueError("Invalid shade record")
         if (
             not isinstance(sid, str)
@@ -98,6 +98,8 @@ def validate(doc):
             or not shade["name"]
         ):
             raise ValueError("Shade ID and name are required")
+        if "name_source" in shade and shade["name_source"] not in ("gateway","cloud","manual"):
+            raise ValueError("Unknown display name source")
         if shade["ble_address"] is not None:
             mac = address(shade["ble_address"])
             if mac != shade["ble_address"] or mac in seen_ble:
@@ -184,6 +186,25 @@ def validate(doc):
         ):
             raise ValueError("Receiver cap must not exceed validated hardware capacity")
     return doc
+
+
+def _name_source(shade):
+    source = shade.get("name_source")
+    if source:
+        return source
+    if shade["name"] == "Unidentified shade" or shade["name"].upper() == shade.get("peripheral"):
+        return "radio"
+    # Old records without provenance may be hand-named. Keep those intact.
+    return "manual"
+
+
+def apply_name(shade, name, source):
+    priority = {"radio": 0, "gateway": 1, "cloud": 2, "manual": 3}
+    if not isinstance(name, str) or not name.strip():
+        return
+    if priority[source] >= priority[_name_source(shade)]:
+        shade["name"] = name.strip()
+        shade["name_source"] = source
 
 
 def _new(sid, name, mac=None, gateway_id=None, peripheral=None):
@@ -282,8 +303,9 @@ def import_gateway(doc, payload, *, gateway_id, seen_at):
         found = next((s for s in out["shades"].values() if ref in s["gateway_ids"]), None)
         if found is None:
             sid = identity("gateway", ref)
-            found = _new(sid, row.get("name") or "Unidentified shade", gateway_id=ref)
+            found = _new(sid, "Unidentified shade", gateway_id=ref)
             out["shades"][sid] = found
+        apply_name(found, row.get("name"), "gateway")
         found["sources"][f"gateway:{gateway_id}"] = {"seen_at": seen_at, "rssi": None}
     return validate(out)
 
@@ -302,6 +324,9 @@ def link(doc, keep_id, other_id, *, confirmed):
     keep["ble_address"] = keep["ble_address"] or other["ble_address"]
     keep["peripheral"] = keep["peripheral"] or other["peripheral"]
     keep["gateway_ids"] = sorted(set(keep["gateway_ids"] + other["gateway_ids"]))
+    other_source = _name_source(other)
+    if other_source in ("cloud", "gateway") and other_source != _name_source(keep):
+        apply_name(keep, other["name"], other_source)
     keep["sources"].update(other["sources"])
     del out["shades"][other_id]
     return validate(out)
