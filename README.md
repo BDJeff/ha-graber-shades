@@ -2,7 +2,7 @@
 
 Control compatible Graber Bluetooth shades from Home Assistant. Adjust the top and bottom rails independently, set several shades at once, and see which Bluetooth receiver is serving each motor.
 
-**Experimental community integration · 0.2.2**  
+**Experimental community integration · 0.2.3**  
 This is an independent project. It is not affiliated with Graber, Springs Window Fashions or Home Assistant. Clean Marketplace installation and full standalone movement control still need end-to-end validation. Keep your existing remote available.
 
 <!-- ha-marketplace:exclude-start -->
@@ -57,6 +57,10 @@ Leave **Guide me through discovery** selected. Leave the migration checksum empt
 5. Set the shade name, placement and authorization in the enrollment options. Enable control only for verified shades. Try one small adjustment with the opening clear, then confirm the physical result before scheduling a group.
 
 See the [setup and troubleshooting guide](docs/setup.md) for required credentials, modes, verification and removal.
+
+## Shade names
+
+A name you choose takes priority. Otherwise the integration prefers a nonblank Graber cloud name, then a linked gateway name, then the Bluetooth identifier. Import the cloud inventory again to pick up later cloud renames. Existing custom-looking labels from older versions are preserved when their origin is unknown. Renaming a shade does not change its rail entity IDs.
 
 ## Read the Bluetooth dashboard
 
