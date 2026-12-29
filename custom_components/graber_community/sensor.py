@@ -43,7 +43,7 @@ class InventoryCount(SensorEntity):
 
 
 class ProxyStatus(InventoryCount):
-    _unrecorded_attributes = frozenset({"routing_matrix"})
+    _unrecorded_attributes = frozenset({"routing_matrix", "motion_timing", "passive_comparison", "recent_movement_routes"})
     _attr_name = "Graber Community Bluetooth proxies"
     _attr_icon = "mdi:bluetooth-connect"
 

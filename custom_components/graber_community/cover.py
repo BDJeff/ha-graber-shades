@@ -25,6 +25,7 @@ async def async_setup_entry(hass, entry, async_add_entities):
 class Rail(CoverEntity):
     _attr_should_poll = False
     _attr_has_entity_name = True
+    _unrecorded_attributes = frozenset({"passive_positions"})
     _attr_device_class = CoverDeviceClass.SHADE
 
     def __init__(self, manager, shade, rail):
@@ -43,6 +44,8 @@ class Rail(CoverEntity):
     async def async_added_to_hass(self):
         rails = self.hass.data.setdefault(f"{DOMAIN}_position_rails", set())
         rails.add(self)
+        self.async_on_remove(async_dispatcher_connect(
+            self.hass, self.manager.signal + self.shade["id"], self.async_write_ha_state))
         self.async_on_remove(lambda: rails.discard(self))
         self.async_on_remove(
             async_dispatcher_connect(self.hass, self.manager.signal, self.async_write_ha_state)
@@ -75,10 +78,21 @@ class Rail(CoverEntity):
 
     @property
     def extra_state_attributes(self):
+        state = self._state
+        verified = state.get("verified_at", 0)
+        inferred = self.rail in state.get("inferred_rails", ())
+        endpoint = state.get("top_endpoint_at")
+        measured_at = (endpoint if self.rail == "top" and endpoint else verified) if verified and not inferred else 0
+        evidence = ("unverified" if not verified else "inferred" if inferred else
+                    "reused" if self.rail == "bottom" and endpoint else "measured")
         return {
             "inventory_id": self.shade["id"],
-            "position_source": "Bluetooth" if self._state.get("verified_at") else None,
-            "position_verified_at": self._state.get("verified_at", 0),
+            "passive_positions": self.manager.runtime.passive_display.display(self.shade["id"]),
+            "position_source": "Bluetooth" if measured_at else "Inferred" if verified else None,
+            "position_evidence": evidence,
+            "verification_method": state.get("verification_method") if measured_at else None,
+            "full_open_inferred_at": verified if inferred and verified else None,
+            "position_verified_at": measured_at,
             "position_pending": self._state.get("pending", False),
             "last_error": self._state.get("error"),
             "operating_mode": self.manager.runtime.mode,
