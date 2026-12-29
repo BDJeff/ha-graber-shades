@@ -26,6 +26,8 @@ The dashboard is generated during setup. If it has no shade cards, confirm that 
 
 ## Dashboard options
 
+**Polling intervals:** Start with the defaults. Polling too often can use up Bluetooth proxy connections and delay shade commands and position checks. If responses slow down after you shorten the intervals, increase them again.
+
 Changes take effect without restarting Home Assistant. The generated Options tab uses your existing settings and the receiver list discovered by the integration.
 
 - **Only Home Assistant moves my shades** enables unlimited reuse of clean positions when the target already matches. Leave it off if another controller can move the shade directly. Switching it off restores the previous finite duration or the integration default. A required fresh check takes priority over this option.
