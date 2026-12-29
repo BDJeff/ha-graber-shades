@@ -124,6 +124,8 @@ class Bridge:
         self.scanning = self.online = False
         self.rails, self.capacity = set(), 1
         self.seen = {}
+        self.scan_status = "unknown"
+        self.last_scan_success = self.last_scan_error = None
         self.link_state = "unverified"
         self.last_check = 0
         self.last_error = None
@@ -135,35 +137,61 @@ class Bridge:
         self.last_check = time.time()
         self.last_error = None
 
+    def _offline(self, error):
+        self.online = False
+        self.link_state = "offline"
+        self.last_check = time.time()
+        self.last_error = type(error).__name__
+
     async def collect(self, max_age):
         if self.active or self.scanning:
             return {}
         self.scanning = True
         try:
-            await self.health()
+            try:
+                await self.health()
+            except Exception as exc:
+                self._offline(exc)
+                self.scan_status = "unavailable"
+                return {}
             if self.active:
                 return {}
-            status, data = await self.exchange("GET", "/signals", timeout=25)
-            if status == 409:
-                return {}
-            if status != 200 or not isinstance(data, dict):
-                raise ValueError("Signals unavailable")
-            age = data.get("age", data.get("age_seconds"))
-            signals = data.get("signals")
-            if type(age) not in (int, float) or not 0 <= age <= max_age or not isinstance(signals, dict):
+            try:
+                status, data = await self.exchange("GET", "/signals", timeout=25)
+                if status == 409:
+                    self.scan_status = "busy"
+                    return {}
+                if status in (401, 403):
+                    raise PermissionError("Signals denied")
+                if status != 200 or not isinstance(data, dict):
+                    raise ValueError("Signals unavailable")
+                age = data.get("age", data.get("age_seconds"))
+                signals = data.get("signals")
+                if type(age) not in (int, float) or not 0 <= age <= max_age or not isinstance(signals, dict):
+                    raise ValueError("Invalid or expired signal report")
+            except Exception as exc:
+                if self.active:
+                    self.scan_status = "interrupted"
+                    return {}
+                self.scan_status = "failed"
+                self.last_scan_error = type(exc).__name__
+                if isinstance(exc, PermissionError):
+                    self._offline(exc)
+                    return {}
+                # Only recheck the authenticated transport. Do not retry the
+                # scan, touch the motor or refresh previous signal timestamps.
+                try:
+                    await self.health()
+                except Exception as error:
+                    self._offline(error)
                 return {}
             stamp = time.time() - age
+            self.scan_status = "ok"
+            self.last_scan_success = stamp
+            self.last_scan_error = None
             return {code: (rssi, stamp) for code, rssi in signals.items()
                     if isinstance(code, str) and re.fullmatch("RRBZ_[0-9A-F]{6}", code)
                     and type(rssi) is int and -127 <= rssi < 0}
-        except Exception as exc:
-            if self.active:
-                return {}  # An interrupted scan is not a bridge outage.
-            self.online = False
-            self.link_state = "offline"
-            self.last_check = time.time()
-            self.last_error = type(exc).__name__
-            return {}
         finally:
             self.scanning = False
 
@@ -187,7 +215,8 @@ class Session:
         self.write_started = False
 
     async def read(self):
-        status, data = await self.bridge.exchange("GET", self.prefix + "rails", timeout=45,
+        status, data = await self.bridge.exchange("GET", self.prefix + "rails",
+                                                  timeout=min(45, self.path.get("read_timeout", 45)),
                                                   connect_timeout=self.path["connect_timeout"])
         if status != 200 or not isinstance(data, dict):
             raise ConnectionError("No measured position")
