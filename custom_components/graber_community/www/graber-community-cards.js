@@ -69,6 +69,10 @@ sheet.innerHTML = /* html */ `
   .preset[aria-pressed=true] { box-shadow:inset 0 0 0 1px var(--graber-teal); background:color-mix(in srgb,var(--graber-teal) 12%,transparent); }
   .mini { width:25px; height:29px; position:relative; display:block; pointer-events:none; border-width:3px 2px 2px; }
   .mini, .window { border-color:var(--graber-teal); border-style:solid; background-color:color-mix(in srgb,var(--graber-teal) 8%,var(--card-background-color,#fff)); background-image:linear-gradient(to right,transparent calc(50% - 1px),var(--graber-line) calc(50% - 1px),var(--graber-line) calc(50% + 1px),transparent calc(50% + 1px)),repeating-linear-gradient(to bottom,transparent 0,transparent calc(33.333% - 1px),var(--graber-line) calc(33.333% - 1px),var(--graber-line) 33.333%); }
+  @media (prefers-reduced-motion: no-preference) {
+    .window .cloth { transition:top .3s linear,bottom .3s linear; }
+    .window .rail { transition:top .3s linear; }
+  }
   .cloth { position:absolute; top:var(--shade-top,0%); bottom:var(--shade-bottom,0%); left:0; right:0; pointer-events:none; background:repeating-linear-gradient(to bottom,transparent 0 5px,#ffffff24 5px 6px),color-mix(in srgb,var(--graber-teal) 90%,var(--card-background-color,#fff)); }
   .body { display:grid; grid-template-columns:minmax(85px,1fr) minmax(95px,.78fr); align-items:center; gap:14px; margin-top:14px; }
   .window { position:relative; margin:14px auto; width:min(100%,165px); height:146px; border-width:5px 3px 3px; border-radius:3px; }
@@ -179,6 +183,18 @@ export class GraberCommunityShadeCard extends Base {
     return values.every(v => Number.isFinite(v) && v >= 0 && v <= 100) ?
       Math.round(values.reduce((sum, v) => sum + v, 0) / values.length) : null;
   }
+  passiveFrame() {
+    const bottom = this._hass?.states?.[this.config.bottom];
+    const top = this._hass?.states?.[this.config.top];
+    const frame = bottom?.attributes?.passive_positions;
+    if (!frame || !Number.isInteger(frame.bottom) || frame.bottom < 0 || frame.bottom > 100 ||
+        (this.config.top && (!Number.isInteger(frame.top) || frame.top < 0 || frame.top + frame.bottom > 100)) ||
+        (!this.config.top && frame.top != null) ||
+        (this.config.top && (!top || top.attributes?.inventory_id !== bottom.attributes.inventory_id)) ||
+        !bottom.attributes.inventory_id || ["unknown","unavailable"].includes(bottom.state) ||
+        (top && ["unknown","unavailable"].includes(top.state))) return null;
+    return frame;
+  }
   displayPosition(rail) {
     const estimate = this.estimatedPosition(rail);
     if (estimate !== null) return estimate;
@@ -252,9 +268,10 @@ export class GraberCommunityShadeCard extends Base {
 
     const snapshot = this._hass?.states[config.signal_entity || attrs.bluetooth_signal_entity];
     const signals = snapshot?.attributes;
+    const labelReceiver = receiverLabeler(this._hass?.devices);
     const paths = attrs.inventory_id && Array.isArray(signals?.samples)
       ? signals.samples.filter(s => s.shade_id === attrs.inventory_id)
-          .map(s => ({...s, source: signals.receivers?.[s.source]?.name || s.source}))
+          .map(s => ({...s, source: labelReceiver(s.source, signals.receivers?.[s.source]?.name)}))
       : signals?.signals?.[attrs.bluetooth_peripheral] || [];
     const best = paths.filter(path => Number.isFinite(path.rssi) && Number.isFinite(path.sample_at) &&
       Date.now() / 1000 - path.sample_at >= 0 && Date.now() / 1000 - path.sample_at < 7200)
@@ -301,8 +318,10 @@ export class GraberCommunityShadeCard extends Base {
   renderState() {
     if (!this.config) return;
     const { config, ui } = this;
-    const bottom = this.displayPosition("bottom");
-    const top = config.top ? this.displayPosition("top") : 0;
+    const frame = this.passiveFrame();
+    const bottom = frame?.bottom ?? this.displayPosition("bottom");
+    const top = config.top ? (frame?.top ?? this.displayPosition("top")) : 0;
+    const live = frame && (bottom !== this.position("bottom") || (config.top && top !== this.position("top")));
     const measured = top !== null && bottom !== null;
     const stale = this.position("bottom") === null || (config.top && this.position("top") === null);
     const estimated = this.estimatedPosition("bottom") !== null || (config.top && this.estimatedPosition("top") !== null);
@@ -319,6 +338,7 @@ export class GraberCommunityShadeCard extends Base {
     if (!stale && !estimated) this.refreshNotice = "";
     ui.status.textContent = this.busy ? "Moving…" : !measured ? "Position unavailable" : estimated ? (total === 0 ? "Fully closed (estimated)" : total >= 100 ? "Fully open (estimated)" : (100 - total) + "% covered (estimated)") : stale ? "Last known position" :
       total === 0 ? "Fully closed" : total >= 100 ? "Fully open" : (100 - total) + "% covered";
+    if (live) ui.status.textContent = "Live · " + (100 - total) + "% covered";
     this.cloth.hidden = !measured;
     this.window.classList.toggle("rails-close", measured && total >= 78);
     this.window.style.setProperty("--shade-top", (top ?? 0) + "%");
@@ -340,7 +360,7 @@ export class GraberCommunityShadeCard extends Base {
       const bottomOnly = this.gatewayBottom() && layout.top === 0;
       button.disabled = !(bottomOnly ? this.ready("bottom") : ready) ||
         !this._hass?.services?.graber_community?.run_schedule;
-      button.setAttribute("aria-pressed", String(!stale && !estimated && top === layout.top && bottom === layout.bottom));
+      button.setAttribute("aria-pressed", String(!live && !stale && !estimated && top === layout.top && bottom === layout.bottom));
     }
     const detail = this.error || ((stale || estimated) && !this.refreshing ? this.refreshNotice : "") || "";
     const technical = Boolean(this.error) || /timeout|attempt|esp32|bluetooth|traceback/i.test(detail) || detail.length > 180;
@@ -393,11 +413,34 @@ export class GraberCommunityShadeCard extends Base {
     return this.submit({ [this.activeRail]: next }, this.activeRail);
   }
 }
-export function proxyRows(attributes, nowSeconds) {
+// Match the Bluetooth address, never a similar hostname or the Wi-Fi MAC.
+// Optional display aliases are scoped to this installation, never routing keys.
+const receiverAliases = Object.freeze({});
+export function receiverLabeler(devices, aliases = receiverAliases) {
+  const names = new Map();
+  for (const device of Object.values(devices || {})) {
+    for (const [type, address] of device.connections || []) {
+      if (type !== "bluetooth" || !address) continue;
+      const key = address.toLowerCase();
+      const custom = device.name_by_user?.trim();
+      if (custom || !names.has(key)) names.set(key, custom || device.name);
+    }
+  }
+  return (id, fallback) => {
+    const alias = Object.hasOwn(aliases, id) ? aliases[id] : null;
+    const label = alias || names.get(id?.toLowerCase()) || fallback || id || "Unknown";
+    const full = label.replace(/\s*\((?:[a-f\d]{2}:){5}[a-f\d]{2}\)$/i,"").trim() || label;
+    return full.replace(/\b(?:bluetooth|proxy|bridge)\b/gi, " ")
+      .replace(/\(\s*\)/g, " ").replace(/^[\s:–—-]+|[\s:–—-]+$/g, "")
+      .replace(/\s+/g, " ") || full;
+  };
+}
+
+export function proxyRows(attributes, nowSeconds, label = receiverLabeler()) {
   const names = attributes?.shade_names || {};
   return (attributes?.samples || []).map(sample => ({
     shade: names[sample.shade_id] || sample.shade_id,
-    receiver: attributes?.receivers?.[sample.source]?.name || sample.source,
+    receiver: label(sample.source, attributes?.receivers?.[sample.source]?.name),
     rssi: sample.rssi,
     age: Math.max(0, Math.floor(nowSeconds - sample.sample_at)),
   })).sort((a, b) => a.shade.localeCompare(b.shade) || a.receiver.localeCompare(b.receiver));
@@ -432,14 +475,15 @@ export class GraberCommunityProxyCard extends Base {
     const scroll = node("div"); scroll.className = "scroll";
     const receivers = node("table");
     const header = node("tr"); ["Receiver", "HA connected", "Active / cap", "Success / safe failure / uncertain"].forEach(text => header.append(node("th", text))); receivers.append(header);
-    for (const receiver of Object.values(attrs.receivers || {})) {
+    const label = receiverLabeler(this._hass.devices);
+    for (const [id,receiver] of Object.entries(attrs.receivers || {})) {
       const row = node("tr");
-      [receiver.name, receiver.connected_to_ha ? "Yes" : "No", `${receiver.active || 0} / ${receiver.capacity || 1}`, `${receiver.successes || 0} / ${receiver.safe_failures || 0} / ${receiver.uncertain_failures || 0}`].forEach(text => row.append(node("td", String(text)))); receivers.append(row);
+      [label(id, receiver.name), receiver.connected_to_ha ? "Yes" : "No", `${receiver.active || 0} / ${receiver.capacity || 1}`, `${receiver.successes || 0} / ${receiver.safe_failures || 0} / ${receiver.uncertain_failures || 0}`].forEach(text => row.append(node("td", String(text)))); receivers.append(row);
     }
     scroll.append(receivers);
     const table = node("table"); const head = node("tr");
     ["Shade", "Receiver", "RSSI", "Age"].forEach(text => head.append(node("th", text))); table.append(head);
-    for (const entry of proxyRows(attrs, Date.now() / 1000)) {
+    for (const entry of proxyRows(attrs, Date.now() / 1000, label)) {
       const row = node("tr"); [entry.shade, entry.receiver, `${entry.rssi} dBm`, `${entry.age}s`].forEach(text => row.append(node("td", text))); table.append(row);
     }
     scroll.append(table); card.append(scroll);
@@ -606,7 +650,8 @@ class ShadeRouting extends HTMLElement{
  const data=this.resolvedRows(this.data);
  if(!data||data.version!==1||!Array.isArray(data.paths)||!Array.isArray(data.shades)){
  this.shadowRoot.innerHTML='<style>'+css+'</style><article class="empty">Routing data unavailable</article>';return}
- const byId=new Map(data.paths.filter(p=>p&&typeof p.id==='string'&&p.id).map(p=>[p.id,p]));
+ const label=receiverLabeler(this.h?.devices);
+ const byId=new Map(data.paths.filter(p=>p&&typeof p.id==='string'&&p.id).map(p=>[p.id,p.type==='ble'&&!data.preview?{...p,label:label(p.id,p.label)}:p]));
  const proxies=Array.from(byId.values()).filter(p=>p.type==='ble');
  const now=data.preview===true?data.at:Date.now()/1000;
  const samples=(s,p)=>{const item=s.signals?.[p.id],age=now-item?.at,v=item?.rssi;
@@ -659,17 +704,10 @@ export class GraberRecoveryCard extends Base {
     this.previous = snap;
     this.devices = this.state.devices;
     const root = this.shadowRoot || this.attachShadow({mode:"open"});
-    const labels = new Map();
-    for (const d of Object.values(this.devices || {})) {
-      for (const [type, id] of d.connections || []) {
-        if (type === "bluetooth" && id) labels.set(id.toLowerCase(), d.name_by_user || d.name);
-      }
-    }
+    const label = receiverLabeler(this.devices);
     const available = snap && !["unknown","unavailable"].includes(snap.state);
     const rows = Object.entries(available ? snap.attributes.receivers || {} : {}).map(([id,r])=>{
-      const raw = labels.get(id.toLowerCase()) || r.name || id;
-      const name = raw.replace(/\s*\((?:[a-f\d]{2}:){5}[a-f\d]{2}\)$/i,"").trim() || raw;
-      return {...r, id, name};
+      return {...r, id, name:label(id,r.name)};
     });
     const states = {quarantined:"Isolated",degraded:"Degraded",testing:"Testing",normal:"Normal"};
     const rank = r => Object.keys(states).indexOf(r.circuit);
