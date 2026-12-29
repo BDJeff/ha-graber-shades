@@ -17,6 +17,7 @@ class Option:
     travel: float = 0.
     paired: bool = False
     premiums: tuple = ()
+    follow: "Option | None" = None
 
 
 def forecast(assignment):
@@ -41,7 +42,7 @@ def forecast(assignment):
         finish = start + option.cost + penalty
         slots[index] = finish
         if option.paired and after is None:
-            work.append((option, finish))
+            work.append((option.follow or option, finish))
             continue
         last = max(last, finish + option.travel)
         total += finish
@@ -100,6 +101,7 @@ class MovementAllocator:
     """One scheduler turn to see ready peers, no timer or retained lease."""
 
     def __init__(self, policy):
+        self.policy = policy
         self.ready = {}
         self.acks = deque(maxlen=policy.max_paths)
 
@@ -113,39 +115,157 @@ class MovementAllocator:
         samples = [value for sid, src, value, at in self.acks
                    if sid == motor and src == source and 0 <= now - at <= horizon]
         if not samples:
-            return estimate
+            # After restart, use successful link setup for this pair. Never
+            # fold motor travel or delayed position confirmation into service.
+            events = self.history(motor, source, now, horizon)
+            links = [e["connect_seconds"] for e in events if e["ok"] and e.get("connect_seconds")]
+            if not links:
+                return estimate
+            overhead = [max(0., e["elapsed"] - e["connect_seconds"]) for e in events
+                        if e["ok"] and e["read"] and e.get("elapsed") and e.get("connect_seconds")]
+            predicted = median(links) + (median(overhead) if overhead else 0.)
+            return (predicted * len(links) + estimate) / (len(links) + 1)
         return (median(samples) * len(samples) + estimate) / (len(samples) + 1)
+
+    def history(self, motor, source, now, horizon):
+        return [e for e in self.policy.routes.get((motor, source), ())
+                if 0 <= now - e["at"] <= horizon]
+
+    def predict(self, motor, source, health=None):
+        p = self.policy
+        h = health or p.allocation_health(motor, source)
+        now = p.clock()
+        estimate = h["mean_seconds"] or p.connect_timeout(motor, source)
+        service = self.service(motor, source, estimate, now, p.route_limit)
+        past = self.history(motor, source, now, p.route_limit)
+        durations = tuple(e["elapsed"] for e in past if e.get("elapsed")
+                          and (e["read"] or not e["ok"]))
+        # Sparse median predictions hide a long tail of slow connections.
+        # Include its measured cost without giving a single outlier full weight.
+        if durations:
+            service = max(service, (service + sum(durations)) / (1 + len(durations)))
+        return service, durations
+
+    def _release(self, batch):
+        if self.ready is batch:
+            self.ready = {}
+        live = {key: row for key, row in batch.items() if not row[0].done()}
+        try:
+            plans = {}
+            for key, (_, build, busy) in live.items():
+                if len(live) > 1 or busy():
+                    try:
+                        plans[key] = build()
+                    except (ValueError, RuntimeError, LookupError):
+                        continue
+            hints = allocate(plans)
+            order = launch_order(list(live), plans, hints)
+        except Exception as exc:
+            for future, _, _ in live.values():
+                if not future.done():
+                    future.set_exception(exc)
+            return
+        for key in order:
+            future = live[key][0]
+            if not future.done():
+                future.set_result(hints.get(key))
 
     async def join(self, options, busy):
         key = object()
         batch = self.ready
-        batch[key] = options
+        loop = asyncio.get_running_loop()
+        future = loop.create_future()
+        if not batch:
+            loop.call_soon(self._release, batch)
+        batch[key] = future, options, busy
         try:
-            await asyncio.sleep(0)
-            if self.ready is batch:
-                self.ready = {}
-                plans = {}
-                if len(batch) > 1 or busy():
-                    for peer, build in batch.items():
-                        try:
-                            plans[peer] = build()
-                        except (ValueError, RuntimeError, LookupError):
-                            # A disappearing path must not abort a peer.
-                            # Normal dispatch still validates this request.
-                            continue
-                hints = allocate(plans)
-                for peer in batch:
-                    batch[peer] = hints.get(peer)
-            return batch[key]
+            return await future
         finally:
             batch.pop(key, None)
 
 
+def launch_order(keys, plans, hints):
+    """Reorder only contested lanes within this batch, preserving all other turns."""
+    order = list(keys)
+    groups = {}
+    for i, key in enumerate(keys):
+        rows = plans.get(key)
+        if not rows:
+            continue
+        # Diversions are hints and may disappear at admission. Compare
+        # contested primary paths before the live availability check.
+        option = rows[0]
+        src = option.source
+        groups.setdefault(src, []).append((i, key, option))
+    for group in groups.values():
+        if sum(key not in hints for _, key, _ in group) <= max(1, group[0][2].free) or any(o.paired for _, _, o in group):
+            continue
+        def score(seq):
+            # Optimize time until the last dispatch, then aggregate latency.
+            # No motor travel on the shared connection.
+            slots = list(seq[0][2].lanes) or [0.] * max(1, seq[0][2].free)
+            total = 0.
+            for _, _, option in seq:
+                lane = slots.index(min(slots))
+                slots[lane] += option.cost
+                total += slots[lane]
+            return max(slots), total
+        trial = sorted(group, key=lambda row: row[2].cost)
+        old, new = score(group), score(trial)
+        if new[0] <= old[0] + 1e-9 and new[1] < old[1]:
+            for (index, _, _), (_, key, _) in zip(group, trial):
+                order[index] = key
+    return order
+
+
 def options(router, shade, rail, gateway, *, paired=False):
-    if gateway and router.choices(shade)[0] == "gateway":
-        return []
     rows = router._candidate_rows(shade, movement=True, rail=rail)
-    return _ranked_options(router, shade, rows, paired)
+    radio = _ranked_options(router, shade, rows, paired)
+    sid = shade["id"]
+    if (not gateway or rail != "bottom" or not router.live.get("gateway_enabled")
+            or not router.gateway or not router.gateway.available(sid)):
+        return radio
+    busy = router.gateway.lock.locked()
+    prior = radio[0].service if radio else shade["travel_seconds"]
+    cost, probability, service, proven = router.planner.dispatch_cost(sid, "gateway", prior, .5)
+    # A gateway can carry just the bottom command. Any subsequent top
+    # request must be allocated independently on a live Bluetooth path.
+    follow = None
+    if paired:
+        top_rows = router._candidate_rows(shade, movement=True, rail="top")
+        follow = next(iter(_ranked_options(router, shade, top_rows)), None)
+    hub = Option("gateway", int(not busy), cost, probability, service,
+                 (service if busy else 0.,), shade["travel_seconds"], paired=bool(follow), follow=follow)
+    if not radio or router.choices(shade)[0] == "gateway":
+        return [hub]
+    if proven and not busy and (not paired or follow):
+        radio.append(hub)
+    return radio
+
+
+def diversion_cost(cost, health, row, primary, primary_row, interval):
+    """Price weaker overflow paths using the pair's observed timing uncertainty."""
+    if not primary or not primary["successes"]:
+        return cost
+    def signal(item):
+        v = item.get("rssi")
+        return v if isinstance(v, (int, float)) and -127 <= v < 0 else -float("inf")
+    if signal(row) >= signal(primary_row):
+        return cost
+    # The score already includes decayed samples and a smoothed win rate.
+    # An equally well-supported route can still absorb excess work.
+    n = health["effective_samples"]
+    support = min(1., (1+n)/(1+primary["effective_samples"]))
+    win = min(1., health["success_probability"]/primary["success_probability"])
+    age = max(0., (row.get("sample_age") or 0) - (primary_row.get("sample_age") or 0))
+    freshness = interval/(interval+age) if interval else 1.
+    risk = 1. - support * win * freshness
+    if risk <= 0:
+        return cost
+    ceiling = health["cost_upper"]
+    if ceiling is None:
+        return float("inf")
+    return cost + risk * max(0., ceiling-cost)
 
 
 def _ranked_options(router, shade, rows, paired=False):
@@ -155,6 +275,7 @@ def _ranked_options(router, shade, rows, paired=False):
     by_source = {r["source"]: r for r in rows}
     evidence = policy._route_evidence(sid)
     result = []
+    primary = None
     for src in order:
         row = by_source[src]
         gate = router.queues[src]
@@ -162,8 +283,7 @@ def _ranked_options(router, shade, rows, paired=False):
         free = max(0, gate.capacity - gate.active - gate.waiting_moves) if row["available"] else 0
         if result and (not free or not policy.proven_movement(src,row,h)):
             continue
-        estimate = h["mean_seconds"] or policy.connect_timeout(sid, src)
-        service = router.allocator.service(sid, src, estimate, router.clock(), policy.route_limit)
+        service, _ = router.allocator.predict(sid, src, h)
         probability = h["success_probability"]
         if policy.breaker.state(src) == "degraded":
             # Charge for receiver-wide misses in proportion to pair uncertainty.
@@ -181,6 +301,13 @@ def _ranked_options(router, shade, rows, paired=False):
             if h["cost_upper"] is None and result:
                 continue
             cost = max(cost, h["cost_upper"] or cost)
+        if result:
+            cost = diversion_cost(cost, h, row, primary, by_source[result[0].source],
+                                  policy.signal_interval)
+            if cost == float("inf"):
+                continue
+        else:
+            primary = h
         slots = gate.movement_lanes(service)
         # Already-admitted lanes are priced by the existing contention model.
         extra = router.planner.contention(src, gate.active)
@@ -199,8 +326,7 @@ def faster_free(router, shade, rail, source, allowed):
     if not current or current["available"]:
         return None
     h = policy.allocation_health(sid,source)
-    service = router.allocator.service(sid,source,h["mean_seconds"] or policy.connect_timeout(sid,source),
-                                       router.clock(),policy.route_limit)
+    service, _ = router.allocator.predict(sid, source, h)
     queued_finish = current["queue_seconds"] + service/h["success_probability"]
     choices = []
     for option in _ranked_options(router, shade, list(rows.values())):

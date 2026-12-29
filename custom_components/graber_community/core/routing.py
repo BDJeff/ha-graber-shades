@@ -8,6 +8,7 @@ Only connection/pre-write failures and read failures can select another path.
 import asyncio
 import logging
 from contextvars import ContextVar
+from collections import deque
 from itertools import count
 
 _request = ContextVar("route_request", default=None)
@@ -17,9 +18,9 @@ import time
 from contextlib import asynccontextmanager
 
 from .models import Acknowledged
-from .route_engine import Planner, alternate, budget, movement_budget
+from .route_engine import Planner, alternate, budget, movement_budget, verification_budget
 from .protocol import at_target, settle_delay, matches, GattSession, PendingPosition
-from .adaptive_poll import recovery_paths, deferred_read
+from .adaptive_poll import recovery_paths, deferred_read, verifying
 from .deferred import claim_probe
 from .protocol import VerificationPending, DeliveryUncertain, NotConfirmed, SafeExhausted
 from .live import Admission, Settings
@@ -85,6 +86,7 @@ class RoutedTransport:
             clock,
         )
         self.policy = ReceiverPolicy(clock=clock, signal_interval=self.signals.interval)
+        self.policy.sample = self.signals.get
         self.queues, self.statistics = {}, {}
         self._saved_limits = {}
         self.moving = set()
@@ -103,6 +105,7 @@ class RoutedTransport:
         self.live = Settings()
         self.admission = Admission()
         self.allocator = MovementAllocator(self.policy)
+        self.movement_log = deque(maxlen=self.policy.max_paths)
         self.settling = {}
         self.read_waiters = {}
         self.link_stats = {}
@@ -141,6 +144,16 @@ class RoutedTransport:
                 'queue_seconds': self.planner.contention(source,slots.active) + slots.expected_wait(budget(self.policy,shade['id'],source,movement), movement=movement),
                 'load': slots.active/slots.capacity if slots else 0, '_path': path})
         return candidates
+
+    def trace_move(self, sid, rail, source, reason, phase, result, candidates, preferred=None):
+        # Never store exception messages, command bytes or credentials.
+        self.movement_log.append(dict(at=self.clock(), shade=sid, rail=rail,
+            source=source, reason=reason, preferred=preferred, phase=phase, result=result,
+            candidates=candidates))
+        try:
+            self.observations_changed()
+        except Exception:
+            _log.warning("Movement diagnostics could not be saved")
 
     def receiver_snapshot(self, wall):
         return receiver_snapshot(self, wall)
@@ -337,10 +350,13 @@ class RoutedTransport:
             source,_ = self.choices(shade,excluded)
             if source is None:
                 raise SafeExhausted("No available bottom route")
+            preferred = source
+            reason = "fallback" if excluded else "rank"
             if _allocation and not excluded and source == _allocation[0]:
                 alternatives = movement_options(self, shade, rail, True)
                 if any(opt.source == _allocation[1] and opt.free for opt in alternatives):
                     source = _allocation[1]
+                    reason = "batch_capacity"
             excluded.add(source)
             if source!="gateway":
                 # A selected bottom path used to be pinned until its queue
@@ -350,12 +366,14 @@ class RoutedTransport:
                 while True:
                     try:
                         return await self._perform(shade,"move",rail,target,pin,authorize=authorize,
-                                                   _only=source,_spare=remaining, _first=len(excluded) == 1)
+                                                   _only=source,_spare=remaining, _first=len(excluded) == 1,
+                                                   _reason=reason, _preferred=preferred)
                     except ReceiverDeferred as change:
                         if not remaining or getattr(change,"destination",None) not in remaining:
                             raise
                         excluded.discard(source)
                         source = change.destination
+                        reason = "shorter_queue"
                         remaining.remove(source)
                         excluded.add(source)
                     except SafeExhausted:
@@ -373,11 +391,13 @@ class RoutedTransport:
                     _log.info("request=%s motor=%s op=move rail=%s attempt=%s via=gateway queue=%.3f",
                               req[0] if req else "-", sid, rail, next(req[1]) if req else "-",
                               self.clock() - started)
+                    send_started = time.monotonic()
                     if hasattr(self.gateway, "send_checked"):
                         await self.gateway.send_checked(sid, target, authorize)
                     else:
                         await self.gateway.send(sid,target)
                     sent = True
+                    self.planner.acknowledge(sid, source, time.monotonic() - send_started)
                     if getattr(authorize, "background_verification", False):
                         record_successful_command(self.last_command_paths, sid, source, self.clock())
                         return Acknowledged(shade["travel_seconds"], source, started)
@@ -403,6 +423,8 @@ class RoutedTransport:
                 except Exception as exc:
                     raise DeliveryUncertain("Gateway movement unconfirmed") from exc
                 finally:
+                    self.trace_move(sid,rail,"gateway",reason,"gateway",
+                                    "sent" if sent else "unconfirmed",[],preferred)
                     if not (sent and getattr(authorize, "background_verification", False)):
                         self.planner.observe(sid,rail,source,confirmed,self.clock()-started)
                     self.observations_changed()
@@ -417,6 +439,8 @@ class RoutedTransport:
             # Re-rank after waiting for the motor lock and global admission.
             selected = {refresh()}
         allocation = kwargs.pop("_allocation", None)
+        reason = kwargs.pop("_reason", "rank")
+        preferred = kwargs.pop("_preferred", None)
         only = kwargs.pop("_only", None)
         first = kwargs.pop("_first", True)
         spare = kwargs.pop("_spare", None)
@@ -450,6 +474,17 @@ class RoutedTransport:
             session = None
             timings = path["_timings"] = {}
             concurrency = 1
+            choices = []
+            if operation == "move":
+                try:
+                    options_now = self._candidate_rows(shade, movement=True, rail=rail)
+                    choices = [dict(source=r["source"], rssi=r.get("rssi"),
+                        age=r.get("sample_age"), queue=r.get("queue_seconds"),
+                        available=r.get("available"), selected=r["source"] == source) for r in
+                        options_now]
+                except Exception:
+                    # Diagnostics must not strand an admitted session.
+                    choices = []
             queued = started = time.monotonic()
             try:
                 def reconsider():
@@ -470,7 +505,11 @@ class RoutedTransport:
                 if refresh and (slots.active or slots.waiting_moves or self.admission.moves
                                 or self.pending > 1):
                     continue
-                async with slots.slot(movement=operation == "move",reconsider=reconsider) as lease:
+                prediction = None
+                if operation == "move" and not correction:
+                    prediction = self.allocator.predict(sid, source)
+                async with slots.slot(movement=operation == "move", reconsider=reconsider,
+                                      forecast=prediction) as lease:
                     if not self.live.get(source+"/participating") or not self.policy.dispatchable(row):
                         continue
                     if not self.enabled:
@@ -498,6 +537,15 @@ class RoutedTransport:
                         path["connect_timeout"] = movement_budget(
                             self.policy, sid, source, concurrency, path["connect_timeout"], options)
                     self._limit_timeout(path)
+                    if operation == "read" and verifying(sid) and not recheck and (limit < 0 or attempts <= limit):
+                        # Only this detached GET may use a shorter budget.
+                        # Never leak it onto a provider's cached path object.
+                        bound = verification_budget(self.policy, sid, source, concurrency,
+                                                    (r for r in provide() if r["source"] not in tried),
+                                                    progressing=getattr(verifying(sid), "status", None) == "progress")
+                        if bound is not None:
+                            path = dict(path, read_timeout=bound,
+                                        connect_timeout=min(bound, path["connect_timeout"]))
                     self.active += 1
                     if operation == 'move':
                         self.moving.add(sid)
@@ -544,6 +592,17 @@ class RoutedTransport:
                         if continued:
                             rail = continued[0]
                             args = (*continued, *args[2:])
+                        if operation == "move":
+                            why = ("verified_correction" if correction else "fallback" if attempts > 1
+                                   else "batch_capacity" if row.get("_allocated") else
+                                   "queue_rank" if reason == "rank" and any(
+                                       r["queue"] for r in choices) else reason)
+                            if (isinstance(session, GattSession) and outcome == "DeliveryUncertain"
+                                    and getattr(session, "setup_interrupted", False)):
+                                outcome = "pre_execute_disconnect"
+                            self.trace_move(sid,rail,source,why,
+                                getattr(session,"phase",timings.get("phase","connect")),outcome,
+                                choices,preferred or (allocation[0] if allocation else None))
                         _log.info("request=%s motor=%s op=%s rail=%s attempt=%s via=%s queue=%.3f link=%.3f result=%s write_started=%s precheck=%.3f "
                                   "budget=%.3f load=%d peak=%d connect=%.3f session=%.3f cleanup=%.3f "
                                   "phase=%s cleanup_error=%s bottom_read=%.3f top_read=%.3f",
@@ -642,6 +701,8 @@ class RoutedTransport:
             if operation == "move":
                 if isinstance(result, Acknowledged):
                     elapsed = time.monotonic() - started
+                    if rail == "bottom" and getattr(session, "write_started", True):
+                        self.planner.acknowledge(sid, source, elapsed)
                     if result.delay > 0:
                         self.allocator.observe(sid, source, elapsed, self.clock())
                     result = Acknowledged(result.delay, source, self.clock() - elapsed)
@@ -677,13 +738,20 @@ class RoutedTransport:
                 or self.probe_task and not self.probe_task.done()):
             return
         breaker = self.policy.breaker
-        due = [src for src in breaker.incidents if breaker.due(src)
+        from .path_reference import rank, signal
+        due = [src for src in breaker.incidents.keys() | breaker.checks.keys() if breaker.verification_due(src)
                and self.live.get(src+"/participating")]
-        for src in sorted(due, key=lambda s: breaker.incidents[s]["due"]):
+        def priority(src):
+            if breaker.isolated(src):
+                return (0, breaker.incidents[src]["due"], src)
+            return (1, breaker.checks[src], src)
+        for src in sorted(due, key=priority):
+            if self.policy.outage(src) and not breaker.isolated(src):
+                continue
             candidates = []
             for sid, shade in self.inventory["shades"].items():
                 sample = self.signals.get(sid, src)
-                if not sample or not 0 <= self.clock()-sample[1] <= self.signals.interval:
+                if not sample or not signal(sample[0]) or not 0 <= self.clock()-sample[1] <= self.signals.interval:
                     continue
                 try:
                     self.read_authorize(shade)
@@ -693,8 +761,18 @@ class RoutedTransport:
                 confirmed = any(other != src and motor == sid and won and
                                 0 <= self.clock()-at <= self.policy.window
                                 for at,other,motor,won in reversed(breaker.samples))
-                candidates.append((confirmed,sample[0],shade))
-            for _, _, shade in sorted(candidates,key=lambda item:item[:2],reverse=True):
+                if not breaker.isolated(src) and self.policy.remaining(sid, src):
+                    continue
+                score = rank(self.policy, sid, src, self.clock(), sample[0], confirmed)
+                if not breaker.isolated(src) and not (confirmed or score[1]):
+                    continue
+                # Rotate away from a recent failed verification if another
+                # known-good shade can independently check this receiver.
+                past = self.policy.routes.get((sid, src), ())
+                missed = (past and past[-1].get("probe") and not past[-1]["ok"]
+                          and self.clock()-past[-1]["at"] < self.policy.window)
+                candidates.append(((not bool(missed), *score), shade))
+            for _, shade in sorted(candidates, key=lambda item:item[0], reverse=True):
                 rows = self._candidate_rows(shade)
                 if any(r["source"]==src and r["available"] and not r["load"] for r in rows):
                     self.probe_task = asyncio.create_task(self._probe_link(shade,rows,src))
@@ -722,6 +800,14 @@ class RoutedTransport:
             finally:
                 self.policy.checking.discard(source)
         return await self._probe_link(shade, rows, source)
+
+    def _count_probe(self, source, ok):
+        item = self.link_stats.setdefault(source, [0, 0, 0.0, 0])
+        item[0] += 1
+        item[1] += int(ok)
+        breaker = self.policy.breaker
+        if not breaker.isolated(source):
+            breaker.checks.pop(source, None)
 
     def _limit_timeout(self, path):
         cap = self.live.get("connect_ceiling_seconds")
@@ -778,11 +864,15 @@ class RoutedTransport:
         except ReceiverBusy:
             return
         except Exception as error:
-            self.policy.failure(shade['id'], source, elapsed=time.monotonic()-started,
+            if not self.enabled:
+                return
+            self._count_probe(source, False)
+            self.policy.failure(shade['id'], source, probe=True, elapsed=time.monotonic()-started,
                 connect_seconds=timings.get('connect_seconds'), read=True, timed_out=isinstance(error, TimeoutError),
                 connection_established=timings.get('connection_established'))
         else:
-            self.policy.success(shade['id'], source, elapsed=time.monotonic()-started,
+            self._count_probe(source, True)
+            self.policy.success(shade['id'], source, probe=True, elapsed=time.monotonic()-started,
                 connect_seconds=timings.get('connect_seconds'), read=True,
                 connection_established=timings.get('connection_established', True))
         self.observations_changed()

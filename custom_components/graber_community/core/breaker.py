@@ -14,10 +14,28 @@ class CircuitBreaker:
         self.policy = policy
         self.incidents = {}
         self.samples = deque(maxlen=2048)
+        self.checks = {}
         self.transitions = deque(maxlen=512)
         # Pre-write connection failures can warn and reduce load. They never
         # count as failed verification reads, isolation proofs or reboot votes.
         self.setup_failures = deque(maxlen=512)
+
+    def request_check(self, source, now):
+        if not self.isolated(source):
+            if source not in self.checks and len(self.checks) >= self.policy.max_paths:
+                self.checks.pop(min(self.checks, key=self.checks.get))
+            self.checks.setdefault(source, now + self.policy.signal_interval)
+
+    def verification_due(self, source):
+        if self.isolated(source):
+            return self.due(source)
+        due = self.checks.get(source)
+        if due is None or source in self.policy.checking:
+            return False
+        if self.state(source) == "normal" and self.policy.clock()-due > self.policy.window:
+            self.checks.pop(source, None)
+            return False
+        return self.policy.clock() >= due
 
     def setup_miss(self, source, motor, now):
         if self.isolated(source):
@@ -44,6 +62,10 @@ class CircuitBreaker:
         old = self.state(source)
         if old != state:
             self.transitions.append((now, source, old, state))
+        if state == "degraded":
+            self.request_check(source, now)
+        else:
+            self.checks.pop(source, None)
         if state == "normal":
             self.incidents.pop(source, None)
             return
@@ -76,6 +98,10 @@ class CircuitBreaker:
             elif now >= item["due"]:
                 self._change(source, "normal", now)
                 self.samples.append((now, source, motor, True))
+            return
+        if ok and event["read"] and not event.get("slow_check"):
+            self.checks.pop(source, None)
+        if event.get("path_only"):
             return
         if not ok and not event["read"]:
             return
@@ -145,6 +171,9 @@ class CircuitBreaker:
                     continue
                 self.incidents[src] = dict(state=item["state"],misses=item["misses"],
                                            since=now+(item["since"]-wall), due=now+(item["due"]-wall))
+        for src, item in self.incidents.items():
+            if item["state"] == "degraded":
+                self.checks[src] = item["due"]
         samples = saved.get("samples")
         if isinstance(samples, list):
             for row in samples[-self.samples.maxlen:]:

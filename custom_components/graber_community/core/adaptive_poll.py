@@ -253,9 +253,14 @@ def deferred_read(sid):
     return scope[3] if scope and scope[0] == sid and scope[2] else False
 
 
+def verifying(sid):
+    scope = _selection.get()
+    return scope[4] if scope and scope[0] == sid and scope[2] else False
+
+
 @contextmanager
-def background_read(sid, sources, *, deferred=False):
-    scope = [sid, sources, True, deferred]
+def background_read(sid, sources, *, deferred=False, verification=False):
+    scope = [sid, sources, True, deferred, verification]
     token = _selection.set(scope)
     try:
         yield
@@ -329,7 +334,8 @@ class VerifiedCorrection:
         return self.claimed
 
     def expedite(self, plan):
-        if (not self.claimed and not plan.failures and self.intent.current(self.token)
+        if (not self.invalid and not self.claimed and not plan.failures
+                and self.intent.current(self.token)
                 and self.intent.clock() >= self.due):
             plan.next_at = min(plan.next_at, plan.clock())
 

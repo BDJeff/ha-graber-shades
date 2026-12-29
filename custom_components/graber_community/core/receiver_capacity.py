@@ -11,6 +11,7 @@ from .receiver_policy import ReceiverDeferred
 class CapacityLease:
     def __init__(self, gate):
         self.started = gate.clock()
+        self.forecast = None
         self.epoch = gate.epoch
         self.peak = gate.active + 1
         self.outcome = None
@@ -41,6 +42,7 @@ class AdaptiveSlots:
         self.epoch = self.success_streak = 0
         self.leases = set()
         self.waiters = {}
+        self.forecasts = {}
         self.durations = deque(maxlen=24)
         self.adjusted = None
         self.warning = False
@@ -118,15 +120,40 @@ class AdaptiveSlots:
             self.epoch += 1
             self.success_streak = 0
 
+    def _remaining(self, lease, typical, now):
+        age = max(0., now - lease.started)
+        if lease.forecast is None:
+            return max(.25, typical - age)
+        service, history = lease.forecast
+        # A link still busy after its forecast is a censored observation.
+        # Use actual longer transactions, or the receiver's typical service
+        # as a sparse-data prior. Never interrupt the holder.
+        if age < service:
+            return max(.25, service - age)
+        tail = [duration - age for duration in history if duration > age]
+        return max(.25, median(tail) if tail else min(service, typical))
+
+    def _ahead(self, typical):
+        try:
+            own = asyncio.current_task()
+        except RuntimeError:
+            own = None
+        for task, movement in self.waiters.items():
+            if own is task:
+                break
+            if movement:
+                forecast = self.forecasts.get(task)
+                yield forecast[0] if forecast else typical
+
     def movement_lanes(self, fallback):
         """Forecast every live slot, including queued movements ahead of us."""
         now = self.clock()
         typical = median([v for at, v in self.durations if 0 <= now - at <= 1800] or [fallback])
-        lanes = sorted(max(.25, typical - (now - lease.started)) for lease in self.leases)
+        lanes = sorted(self._remaining(lease, typical, now) for lease in self.leases)
         # If the learned limit dropped, the earliest releases retire slots.
         lanes = lanes[-self.capacity:] + [0.] * max(0, self.capacity - len(lanes))
-        for _ in range(self.waiting_moves):
-            lanes[lanes.index(min(lanes))] += typical
+        for service in self._ahead(typical):
+            lanes[lanes.index(min(lanes))] += service
         return tuple(sorted(lanes))
 
     def expected_wait(self, fallback=15., *, movement=False):
@@ -143,18 +170,19 @@ class AdaptiveSlots:
         moves = self.waiting_moves - int(own is True)
         reads = self.waiting_reads - int(own is False)
         movement = movement or own is True
-        backlog = moves + (0 if movement else reads)
+        work = list(self._ahead(typical)) if movement else [typical] * (moves + reads)
+        backlog = len(work)
         free = max(0, self.capacity-self.active)
         if free > backlog:
             return 0.
-        residuals = sorted(max(.25, typical-(now-t.started)) for t in self.leases)
+        residuals = sorted(self._remaining(t, typical, now) for t in self.leases)
         if not residuals:
             return 0.
         # Simulate only existing holders/queued work, bounded by queue length.
         lanes = residuals[max(0,len(residuals)-self.capacity):]
-        for _ in range(max(0, backlog-free)):
+        for service in work[free:]:
             i = min(range(len(lanes)), key=lanes.__getitem__)
-            lanes[i] += typical
+            lanes[i] += service
         return min(lanes)
 
     def _finish(self, lease):
@@ -184,10 +212,11 @@ class AdaptiveSlots:
                 self._adjust(1)
 
     @asynccontextmanager
-    async def slot(self, movement=False, *, reconsider=None):
+    async def slot(self, movement=False, *, reconsider=None, forecast=None):
         async with self.condition:
             task = asyncio.current_task()
             self.waiters[task] = bool(movement)
+            self.forecasts[task] = forecast
             if movement:
                 self.waiting_moves += 1
             else:
@@ -201,6 +230,7 @@ class AdaptiveSlots:
                         raise ReceiverDeferred('A better untried receiver became available while queued')
                     if self.active < self.capacity and (movement or not self.waiting_moves):
                         lease = CapacityLease(self)
+                        lease.forecast = forecast
                         self.active += 1
                         lease.queue_pressure = (self.waiting_moves+self.waiting_reads-1
                                                 > max(0,self.capacity-self.active))
@@ -214,6 +244,7 @@ class AdaptiveSlots:
                         pass  # Re-evaluate other receivers, without opening a link.
             finally:
                 self.waiters.pop(task, None)
+                self.forecasts.pop(task, None)
                 if movement:
                     self.waiting_moves -= 1
                 else:

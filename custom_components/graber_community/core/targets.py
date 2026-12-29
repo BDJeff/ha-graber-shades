@@ -331,6 +331,12 @@ class Targets:
                 if g.wake.is_set():
                     continue
                 if self.current(sid,g) and not self.busy(sid):
+                    # A verifier can publish while it still owns the motor.
+                    # That wake is consumed in the busy branch above. Check
+                    # its settled result before starting another transaction.
+                    pos = self.fresh(sid)
+                    if pos and g.missing(pos) is None:
+                        return
                     try:
                         await c.read(sid,force=True)
                         failures=0

@@ -17,9 +17,9 @@ from .alert_recovery import FailedRails
 from .progress_alert import Progress
 from .travel import TravelHistory, Trip
 from .protocol import FullOpen, TopEndpoint, at_target, VerificationPending, DeliveryUncertain, matches, SafeExhausted, NotConfirmed
-from .position_cache import PositionCacheGuard
+from .position_cache import PositionCacheGuard, PositionReads
 from .recovery import IntentRecovery
-from .adaptive_poll import VerifiedCorrection, AdaptivePoll, background_read
+from .adaptive_poll import VerifiedCorrection, AdaptivePoll, background_read, recovery_paths, deferred_read
 
 POSITION_POLL_SECONDS = 300
 POSITION_FRESH_SECONDS = 450
@@ -63,12 +63,17 @@ class ShadeController:
     ):
         self.inventory = validate(inventory)
         self.transport, self.credentials = transport, credentials
+        from .motion_observer import MotionObserver
+        from .passive import PassivePositions
+        self.passive_display = PassivePositions()
+        self.timing = MotionObserver()
         self.clock, self.changed = clock, changed
         self.mode = "passive"
         self.allowlist = set()
         self.states = {}
         self.locks = {}
         self.tasks = set()
+        self.position_reads = PositionReads()
         self.cache_guards = {}
         self.intents = {}
         self.background = {}
@@ -151,6 +156,7 @@ class ShadeController:
                 if self.goals:self.goals.cancel(sid)
                 self._intent(sid).cancel()
                 self._forget_alert(sid)
+            self.states.get(sid, {}).pop("external_candidate", None)
             guard = self._guard(sid)
             if begin:
                 guard.begin_change()
@@ -165,7 +171,7 @@ class ShadeController:
             self.states[sid]["pending"] = False
         self.changed()
 
-    def _publish(self, sid, positions, *, target=None, generation=None):
+    def _publish(self, sid, positions, *, target=None, generation=None, broadcast=False):
         bottom_at = None
         inferred = isinstance(positions, FullOpen)
         if inferred:
@@ -182,6 +188,15 @@ class ShadeController:
         if generation != guard.generation:
             raise ConnectionError("A newer control invalidated this position read")
         state = self.states.setdefault(sid, {})
+        # Only measured fields are evidence. Never infer the other rail.
+        actual = {"bottom": positions["bottom"]} if inferred else (
+            {"top": positions["top"]} if bottom_at is not None else positions)
+        if broadcast:
+            self.passive_display.checked[sid] = self.passive_display.clock()
+            self.position_reads.counts["passive_confirmed"] += 1
+        else:
+            self.timing.sample(sid, actual, time.monotonic(), passive=False)
+            self.passive_display.compare(sid, actual, bool(state.get("pending") or state.get("target")))
         pending = target or state.get("target")
         unmet = bool(pending and not at_target(positions, pending[0], pending[1], shade["rails"] == "dual"))
         # Even a still-settling observation can veto a correction.
@@ -208,11 +223,13 @@ class ShadeController:
                 guard.settle_until = min(guard.settle_until, now)
                 gate.trip = None
             gate.wake.set()
+        state.pop("external_candidate", None)
         confirmed = guard.confirm(generation)
         if not confirmed and evidence is not None and evidence.token == intent.token:
             evidence.observe(positions, self.clock(), settled=False)
         state.update(
             positions=positions,
+            verification_method="broadcast" if broadcast else "read",
             available=True,
             # Both entities expose one timestamp. Never make an unmeasured
             # rail look newer. Progress below uses the actual top sample.
@@ -229,6 +246,7 @@ class ShadeController:
         if confirmed and target is not None and not unmet:
             state["confirmed_command"] = (target[0],target[1],state["measurement_revision"])
         state["pending"] = not confirmed
+        self._match_superseding_goal(sid, state)
         gate = self.alert_progress.get(sid)
         if gate and confirmed:
             gate.observe(positions, now, self.clock(), fresh=self.position_is_fresh(sid))
@@ -254,6 +272,48 @@ class ShadeController:
                 *(asyncio.shield(task) for task in pending), return_exceptions=True
             )
 
+    def observe_idle(self, sid, fields, stamp):
+        """Reconcile external movement without completing a commanded intent."""
+        cache = self.passive_display
+        sample = cache.samples.get(sid)
+        state = self.states.get(sid)
+        if (not sample or sample[0] != stamp or sample[1] != fields
+                or not state or not state.get("available") or self.stopped
+                or state.get("pending") or state.get("target") or state.get("verification")
+                or state.get("dirty") or state.get("failed_command")
+                or sid in self.alerts.targets or sid in self.dispatching.values()
+                or sid in self.followups or self._guard(sid).dirty
+                or (sid in self.locks and self.locks[sid].locked())):
+            return
+        shade = self.inventory["shades"][sid]
+        rails = {"bottom", "top"} if shade["rails"] == "dual" else {"bottom"}
+        if set(fields) != rails or not state.get("verified_at"):
+            return
+        candidate = state.get("external_candidate")
+        if not candidate and fields == state.get("positions"):
+            return
+        # A contradiction vetoes even unlimited reuse until resolved. Repeated
+        # packets cannot refresh an unchanged measurement indefinitely.
+        first, last = cache.changes[sid][-1]
+        if not candidate or candidate[0] != first or candidate[1] != last:
+            state["external_candidate"] = (first, dict(last))
+            return
+        if stamp <= first or not cache.display(sid):
+            return
+        # Wait at least two percent of travel and one observed transition.
+        # A long reporting gap need not delay an endpoint for a whole trip.
+        travel = shade["travel_seconds"]
+        span = travel / 50
+        if len(cache.changes[sid]) > 1:
+            span = max(span, min(travel / 3, first - cache.changes[sid][-2][0]))
+        if stamp - first < span:
+            return
+        state.pop("external_candidate", None)
+        state.update(positions=dict(fields), inferred_rails=(), top_endpoint_at=None,
+                     verified_at=self.clock() - (cache.clock() - stamp),
+                     verification_method="external_broadcast")
+        self.changed()
+
     def position_is_fresh(self, sid):
         """Recovery and alerts always use the original freshness window."""
         return self._valid_measurement(sid, self.position_freshness_seconds)
@@ -272,6 +332,7 @@ class ShadeController:
             self.position_freshness_seconds > 0
             and state.get("available", False)
             and not state.get("pending", False)
+            and not state.get("external_candidate")
             and not state.get("dirty", False)
             and not self._guard(sid).dirty
             and type(at) in (int, float)
@@ -313,10 +374,19 @@ class ShadeController:
             return None
         return proof
 
+    def _read_key(self, sid):
+        return (sid, self._guard(sid).generation, self.command_revisions.get(sid, 0),
+                self._intent(sid).token, self.mode)
+
     @tracked
     async def read(self, sid, *, force=True, verifier=None):
         self.authorize(sid)
-        queued_revision = self.states.get(sid, {}).get("measurement_revision", 0)
+        directed = recovery_paths(sid, True) is not None or bool(deferred_read(sid))
+        with self.position_reads.request(self._read_key(sid), pair=verifier is None,
+                                         directed=directed) as flight:
+            return await self._measure(sid, force, verifier, flight)
+
+    async def _measure(self, sid, force, verifier, flight):
         # Give already-runnable commands first access before a standalone
         # read claims a motor or receiver. Never interrupt an active session
         # or defer the safety read inside a movement transaction.
@@ -331,12 +401,20 @@ class ShadeController:
             if verifier is not None and (self.alert_progress.get(sid) is not verifier
                                          or verifier.status in ("confirmed", "stalled")):
                 return state
-            if self.position_is_fresh(sid) and (
-                not force or (state.get("measurement_revision", 0) > queued_revision
-                              and not state.get("inferred_rails"))
-            ):
+            if not force and self.position_is_fresh(sid):
                 return state
-            generation = self._guard(sid).generation
+            guard = self._guard(sid)
+            if (flight.result == (state.get("measurement_revision"), self._read_key(sid))
+                    and state.get("available") and not guard.holds
+                    and not state.get("inferred_rails") and not state.get("top_endpoint_at")
+                    and (self.position_is_fresh(sid) or
+                         (state.get("pending") and self.clock() < guard.settle_until))):
+                # An intermediate pair stays pending. Never publish it twice,
+                # advance a second stall observation or make a dirty cache clean.
+                self.position_reads.counts["shared"] += 1
+                return state
+            generation = guard.generation
+            self.position_reads.counts["reads"] += 1
             plan = self.background.get(sid)
             started = plan.clock() if plan else None
             try:
@@ -345,9 +423,9 @@ class ShadeController:
                     receipt = state.get("verification")
                     def full_open():
                         return verifier is not None and self._full_open_current(sid, verifier, generation, receipt)
-                    if hasattr(session, "read_full_open") and full_open():
+                    if not flight.pairs and hasattr(session, "read_full_open") and full_open():
                         measured = await session.read_full_open(full_open)
-                    elif (verifier is not None and verifier.closed_bottom_at is not None
+                    elif (not flight.pairs and verifier is not None and verifier.closed_bottom_at is not None
                             and hasattr(session, "read_endpoint")):
                         proof = self._endpoint_proof(sid, verifier, generation, state.get("verification"))
                         measured = await session.read_endpoint(proof)
@@ -368,6 +446,7 @@ class ShadeController:
                                and evidence.initial.get("top", 0) > 0
                                and measured.get("top") == 0
                                and evidence.initial["bottom"] < measured["bottom"] < 100)
+                same_request = flight.key == self._read_key(sid)
                 self._publish(sid, measured, generation=generation)
             except Exception as error:
                 if (isinstance(error, SafeExhausted) and generation == self._guard(sid).generation
@@ -393,6 +472,11 @@ class ShadeController:
         if (coordinated and evidence.invalid and not intent.targets
                 and self.alert_progress.get(sid) is verifier):
             verifier.paired_progress = intent.token
+        # Settling this exact intent can retire its token synchronously.
+        # Capture that transition before yielding back to other controllers.
+        if same_request and isinstance(measured, dict):
+            self.position_reads.published(flight, self.states[sid]["measurement_revision"],
+                                          self._read_key(sid))
         return self.states[sid]
 
     def _consider_recovery(self, sid):
@@ -454,6 +538,22 @@ class ShadeController:
             # exception and no timer-created follow-up movement.
             pass
 
+    def _match_superseding_goal(self, sid, state):
+        goal = state.get("superseding_goal")
+        if not goal:
+            return
+        rail, value, token = goal
+        prior = self.alerts.targets.get(sid, {}).get(rail)
+        if self._intent(sid).token != token or not prior:
+            state.pop("superseding_goal", None)
+        elif (self.position_is_fresh(sid) and not state.get("inferred_rails")
+              and not state.get("top_endpoint_at")
+              and state.get("measurement_revision", 0) > prior[1]
+              and at_target(state["positions"], rail, value,
+                            self.inventory["shades"][sid]["rails"] == "dual")):
+            state["confirmed_command"] = (rail, value, state["measurement_revision"])
+            state.pop("superseding_goal", None)
+
     def alert_changes(self):
         for sid, state in self.states.items():
             active = self.alerts.update(sid, state, self.position_is_fresh(sid))
@@ -465,6 +565,7 @@ class ShadeController:
         plans = validate_requests(requests, self.authorize)
         if single and (len(plans) != 1 or len(next(iter(plans.values()))) != 1):
             raise ValueError("Expected one rail")
+        self.timing.request(plans)
         for sid in plans:
             self.command_revisions[sid] = self.command_revisions.get(sid, 0) + 1
         if self.goals:
@@ -614,6 +715,12 @@ class ShadeController:
                 and self.position_reusable(sid) and (not recovery or self.position_is_fresh(sid))
                 and at_target(state.get("positions", {}), rail, target, shade["rails"] == "dual")
             ):
+                # A newer request can already be satisfied without a write.
+                # Keep the proof tied to this intent and the original measurement.
+                if not recovery and rail in self.alerts.targets.get(sid, {}):
+                    state["superseding_goal"] = (rail, target, token)
+                    self._match_superseding_goal(sid, state)
+                    self.changed()
                 # Preserve the original timestamp: a cache hit is not a read.
                 return state
             gate = self.alert_progress.get(sid)
@@ -676,6 +783,8 @@ class ShadeController:
                     if self.goals:
                         self._authorize_intent(sid,token,recovery)
                         self.goals.attempted(sid,rail)
+                    watch = self.timing.begin(sid, rail, target, initial if not recovery else None,
+                                              shade["travel_seconds"], recovery)
                     measured = await session.move(
                         rail,
                         target,
@@ -685,6 +794,11 @@ class ShadeController:
                 if self.alert_progress.get(sid) is not gate or self.stopped:
                     raise PermissionError("Superseded during dispatch")
                 if isinstance(measured, Acknowledged):
+                    if watch and watch["rail"] != rail:
+                        watch["noop"] = True
+                        watch = self.timing.begin(sid, rail, target, {rail:gate.initial[0]} if gate.initial else None,
+                                                  shade["travel_seconds"])
+                    self.timing.ack(watch, measured.source, measured.delay)
                     # Publish no estimated positions. The read is routed afresh
                     # after all write leases and the motor lock have been released.
                     if motion is not None:
@@ -706,6 +820,7 @@ class ShadeController:
                         start = gate.initial[0] if gate.initial else None
                         gate.trip = Trip(self.travel_history, sid, rail, target, start, now,
                                          gate.travel, guard.generation, token)
+                    gate.packet_boundary = self.passive_display.clock()
                     self.receipts[sid] = (rail, measured)
                     state["verification"] = (rail, target, state.get("measurement_revision", 0), token)
                     self._watch(sid, gate)
@@ -829,6 +944,35 @@ class ShadeController:
         def current():
             return not self.stopped and self.alert_progress.get(sid) is gate
 
+        def accept_endpoint():
+            trip = gate.trip
+            if (not current() or not trip or trip.blocked or gate.corrected
+                    or gate.status not in ("waiting", "progress") or sid in self.followups
+                    or self.locks[sid].locked() or self.clock() >= gate.deadline
+                    or self.clock() <= trip.at or self.position_freshness_seconds <= 0
+                    or not hasattr(gate, "packet_boundary")):
+                return False
+            guard = self._guard(sid)
+            receipt = self.states[sid].get("verification")
+            if (self.clock() <= gate.stamp or guard.holds or guard.generation != trip.generation
+                    or self._intent(sid).token != trip.token or not receipt
+                    or receipt[3] != trip.token or (gate.status == "waiting"
+                    and receipt[2] != self.states[sid].get("measurement_revision", 0))):
+                return False
+            values = self.passive_display.endpoint(
+                sid, gate.packet_boundary, trip, gate.targets,
+                self.inventory["shades"][sid]["rails"] == "dual",
+                self.clock() >= max(gate.due, guard.settle_until))
+            if values is None:
+                return False
+            self._publish(sid, values, generation=trip.generation, broadcast=True)
+            if gate.status == "confirmed":
+                self.timing.confirmed_broadcast(sid, trip.rail, trip.target)
+                return True
+            return False
+
+        gate.accept_endpoint = accept_endpoint
+
         async def measure():
             # Yield before taking a motor lock or any radio capacity. A
             # prerequisite read can itself unblock movement. Never wait on
@@ -839,15 +983,46 @@ class ShadeController:
                 available = await self._yield_dispatch(sid, gate)
                 if not current() or gate.stamp != stamp:
                     return
+            trip = gate.trip
+            if (trip and not trip.blocked and not gate.corrected and gate.status == "waiting"
+                    and sid not in self.followups and hasattr(gate, "packet_boundary")
+                    and not getattr(gate, "paced", False)
+                    and self._guard(sid).generation == trip.generation
+                    and self._intent(sid).token == trip.token):
+                # Keep the final travel interval for fallback. Take no lock or receiver.
+                until = min(gate.deadline - gate.travel, self.clock() + trip.travel / 3)
+                stamp = gate.stamp
+                while self.clock() < until:
+                    delay = min(until - self.clock(), self.passive_display.remaining_wait(
+                        sid, gate.packet_boundary, trip.rail, trip.start, trip.target, trip.travel))
+                    if delay <= 0:
+                        break
+                    if not getattr(gate, "paced", False):
+                        gate.paced = True
+                        self.position_reads.counts["paced"] += 1
+                    prior = self.passive_display.changes[sid][-1][0]
+                    gate.wake.clear()
+                    try:
+                        async with asyncio.timeout(delay):
+                            await gate.wake.wait()
+                    except TimeoutError:
+                        pass
+                    if not current() or gate.stamp != stamp or gate.trip is not trip:
+                        return
+                    if (self._guard(sid).generation != trip.generation
+                            or self._intent(sid).token != trip.token):
+                        return
+                    changes = self.passive_display.changes.get(sid)
+                    if not changes or changes[-1][0] <= prior or gate.wake.is_set():
+                        break
+            if accept_endpoint():
+                return
             lock = self.locks[sid]
             if lock.locked():
                 async with lock:
                     return  # Consume the in-flight result before deciding to read again.
             try:
-                if available:
-                    with background_read(sid, available):
-                        await self.read(sid, force=True, verifier=gate)
-                else:
+                with background_read(sid, available or None, verification=True):
                     await self.read(sid, force=True, verifier=gate)
             except Exception:
                 # Communication failures provide no evidence of a stationary motor.
