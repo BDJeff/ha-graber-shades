@@ -65,7 +65,7 @@ class ProxyHealthManager:
             for row in rows:
                 if not row["read"] and row["ok"]:
                     self.command_success[source] = max(row["at"], self.command_success.get(source, 0))
-                if row["at"] > cutoff and row["read"]:
+                if row["at"] > cutoff and row["read"] and not row.get("path_only"):
                     batch.append((row["at"], source, motor, row["ok"]))
             if rows:
                 self._cursor[key] = rows[-1]["at"]

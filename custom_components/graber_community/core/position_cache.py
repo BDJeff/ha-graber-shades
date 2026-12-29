@@ -1,4 +1,7 @@
 """Generation-aware dirty state; no I/O, motor identities or polling policy."""
+from collections import Counter
+from contextlib import contextmanager
+from dataclasses import dataclass
 import time
 
 
@@ -33,3 +36,43 @@ class PositionCacheGuard:
             return False
         self.dirty = False
         return True
+
+
+@dataclass
+class _Flight:
+    key: tuple
+    users: int = 0
+    pairs: int = 0
+    result: tuple | None = None
+
+
+class PositionReads:
+    '''Group overlapping requests before the existing motor lock.
+
+    There is no task to cancel and no grace period. The first caller to get
+    the lock measures. A cancelled reader leaves the next caller in charge.
+    Once published, a measurement is visible only to registered waiters.
+    '''
+    def __init__(self):
+        self.active = {}
+        self.counts = Counter()
+
+    @contextmanager
+    def request(self, key, *, pair, directed):
+        self.counts["requests"] += 1
+        # A directed/deferred probe must earn evidence on its own receiver.
+        flight = _Flight(key) if directed else self.active.setdefault(key, _Flight(key))
+        flight.users += 1
+        flight.pairs += int(pair)
+        try:
+            yield flight
+        finally:
+            flight.pairs -= int(pair)
+            flight.users -= 1
+            if not flight.users and self.active.get(key) is flight:
+                del self.active[key]
+
+    def published(self, flight, revision, completed_key):
+        if self.active.get(flight.key) is flight:
+            del self.active[flight.key]
+            flight.result = (revision, completed_key)

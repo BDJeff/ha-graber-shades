@@ -263,23 +263,27 @@ class GattSession:
         authorize()
         if paired:
             authorize.continue_top(measured)
-        setting_target = False
+        # Only an in-flight setup write can prove that this session
+        # never got to execute. Never classify a policy or cancellation error.
+        motion = getattr(authorize, "motion", None)
+        if motion is not None:
+            motion.prepare(measured)
+        setup_write = False
         try:
             self.phase = "authorize"
+            setup_write = True
             self.write_started = True
             await self.client.write_gatt_char(
                 auth, bytes([0x38]) + bytes.fromhex(pin), response=True
             )
+            setup_write = False
             await self.sleep(0.30)
             authorize()
             raw = target if rail == "bottom" else 100 - target
-            motion = getattr(authorize, "motion", None)
-            if motion is not None:
-                motion.prepare(measured)
             self.phase = "target"
-            setting_target = True
+            setup_write = True
             await self.client.write_gatt_char(target_part, bytes([raw]), response=True)
-            setting_target = False
+            setup_write = False
             await self.sleep(0.15)
             authorize()
             if motion is not None:
@@ -288,10 +292,20 @@ class GattSession:
             await self.client.write_gatt_char(execute, b"\x14", response=True)
         except asyncio.CancelledError:
             raise
-        except Exception:
-            # Do not echo client exceptions: some clients include private data.
+        except Exception as exc:
+            # A generic authorization error is not proof of a link failure.
+            # Do not copy provider exceptions or inspect their text.
+            lost = isinstance(exc, (ConnectionResetError, ConnectionAbortedError, BrokenPipeError))
+            if self.phase == "authorize" and not isinstance(exc, (PermissionError, ValueError)):
+                try:
+                    lost = lost or (getattr(self.client, "is_connected", None) is False
+                                    and getattr(exc, "error_code", None) is None
+                                    and getattr(exc, "att_error_code", None) is None)
+                except Exception:
+                    pass
             failure = DeliveryUncertain("Command delivery is uncertain; no automatic retry")
-            if setting_target:
+            if setup_write and (self.phase == "target" or lost):
+                self.setup_interrupted = True
                 failure.unexecuted_target = dict(measured)
             raise failure from None
         plan = PendingPosition(rail, target, self.shade["travel_seconds"], motion, self.sleep, dual=self.shade["rails"] == "dual")

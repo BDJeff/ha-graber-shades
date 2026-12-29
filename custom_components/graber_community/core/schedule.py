@@ -69,8 +69,30 @@ def endpoints(row, owned):
     return goal
 
 
+def _full_open_proof(attrs, goal, state):
+    """Only the companion of the same full-open measurement can share proof."""
+    stamp = attrs.get("full_open_inferred_at")
+    sid = attrs.get("inventory_id")
+    if not sid or type(stamp) not in (float, int) or attrs.get("current_position") != 0:
+        return None
+    for entity, target in goal.items():
+        if target != 100:
+            continue
+        item = state(entity)
+        if not item:
+            continue
+        bottom = item.attributes
+        if (bottom.get("inventory_id") == sid and bottom.get("current_position") == 100
+                and bottom.get("position_evidence") == "measured"
+                and bottom.get("position_verified_at") == stamp):
+            # The main loop independently checks this bottom for freshness,
+            # pending, dirty and availability. Never authorize a top-only goal.
+            return stamp
+    return None
+
+
 def status(goal, state, started, now, allow_cached=False):
-    """Only settled, measured endpoints count. Never upgrade a cache hit."""
+    """A settled full bottom opening also proves its companion endpoint."""
     oldest = now
     for entity, target in goal.items():
         item = state(entity)
@@ -78,6 +100,8 @@ def status(goal, state, started, now, allow_cached=False):
             return 'pending'
         attrs = item.attributes
         at = attrs.get('position_verified_at')
+        if attrs.get("position_evidence") == "inferred":
+            at = _full_open_proof(attrs, goal, state) if target == 0 else None
         if (type(at) not in (float,int) or not math.isfinite(at) or not 0 < at <= now
                 or attrs.get('position_pending') is not False
                 or attrs.get('position_dirty', False)

@@ -2,7 +2,7 @@
 import asyncio
 import logging
 import time
-from .core.schedule import endpoints, prepare, profile_order, status, unresolved_mask
+from .core.schedule import endpoints, prepare, profile_order, status
 
 _LOG = logging.getLogger(__name__)
 
@@ -16,6 +16,7 @@ class Schedules:
         self.tasks = set()
         self.latest = {}
         self.closed = False
+        self.recovery = None
 
     def register(self):
         if self.hass.services.has_service(self.domain, "run_schedule"):
@@ -29,6 +30,8 @@ class Schedules:
         for task in workers:
             task.cancel()
         await asyncio.gather(*workers, return_exceptions=True)
+        if self.recovery:
+            await self.recovery.stop()
 
     async def run(self, call):
         from homeassistant.auth.permissions.const import POLICY_CONTROL
@@ -55,8 +58,7 @@ class Schedules:
                         raise Unauthorized(context=call.context, entity_id=e, permission=POLICY_CONTROL)
         if self.closed or self.inventory()!=owned:
             raise HomeAssistantError("Shade ownership changed")
-        # The optional external alert tracker has a fixed bit order. Never
-        # register an edited routine against a different set of old goals.
+        # Retain migrated notification names only for matching routines.
         order = profile_order(profile["signature"], targets, rows, owned) if profile else None
         if order:
             profile = dict(profile, order=order)
@@ -92,6 +94,8 @@ class Schedules:
             task.add_done_callback(self.tasks.discard)
         finally:
             self.active -= 1
+            if self.recovery and self.recovery.pending:
+                self.recovery.wake.set()
 
     async def watch(self, profile, goals, token, started, initial, current,
                     travel, outcome):
@@ -140,7 +144,7 @@ class Schedules:
                 failed = {e:v for sid in missing for e,v in goals[sid].items()
                           if status({e:v},self.hass.states.get,started,time.time())!='verified'}
                 if failed:
-                    await self.failure(profile,failed,goals,missing,token,current)
+                    await self.failure(profile,failed,goals,missing,token,current,started)
             elif not stale and not cached:
                 await self.success(profile,started)
         except Exception:
@@ -164,21 +168,15 @@ class Schedules:
         except Exception:
             _LOG.exception("Schedule reporting action %s failed",name)
 
-    async def failure(self, profile, failed, goals, missing, token, current):
+    async def failure(self, profile, failed, goals, missing, token, current, started):
         def relevant():
             return all(self.latest.get(s) is token and current(s) for s in missing)
         if not relevant():
             return
-        if 'job' in profile:
-            payload={'job_key':profile['job']}
-            if profile.get('mask'):
-                # Implicit full-open top verification belongs to the bottom job.
-                mask_entities=set(failed)
-                for sid in missing:
-                    if not mask_entities.intersection(goals[sid]).intersection(profile['order']):
-                        mask_entities.update(goals[sid])
-                payload['failed_mask']=unresolved_mask(profile['order'],mask_entities)
-            await self.service('script.graber_position_recovery_register',payload)
+        if self.recovery:
+            record = await self.recovery.record(profile,failed,goals,started,relevant)
+            if not record or self.recovery.pending.get(profile["notification"]) is not record:
+                return
         if not relevant():
             return
         names=[]
@@ -195,10 +193,11 @@ class Schedules:
 
     async def success(self,profile,started):
         tag=profile['notification']
-        if 'job' in profile:
-            self.hass.bus.async_fire('graber_position_targets_confirmed',
-                dict(job_key=profile['job'],started_at=started))
+        if self.recovery and tag in self.recovery.pending:
+            self.recovery.wake.set()
+            return
         await self.service('persistent_notification.dismiss',{'notification_id':tag})
         await self.service('persistent_notification.dismiss',{'notification_id':tag+'_dispatch'})
-        for name in profile['clear']:
-            await self.service(name,{'message':'clear_notification','data':{'tag':tag}})
+        # Only the household chooses a notification destination.
+        self.hass.bus.async_fire("graber_schedule_alert_cleared",
+            {"notification_id":tag, "title":profile["title"], "message":""})

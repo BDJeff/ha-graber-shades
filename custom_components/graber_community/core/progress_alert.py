@@ -111,6 +111,9 @@ class Progress:
                 continue
             if self.status in ("confirmed", "stalled") or clock() >= self.deadline:
                 return
+            endpoint = getattr(self, "accept_endpoint", None)
+            if endpoint and endpoint():
+                return
             due = max(self.due, settle())
             trip = self.trip
             early = bool(trip and trip.due is not None and not trip.blocked

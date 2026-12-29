@@ -7,10 +7,20 @@ Control both **standard bottom-up** and **top-down/bottom-up** Graber Bluetooth 
 
 You can mix both types in one routine. If your Bluetooth shades are also paired with a **Graber gateway over Z-Wave**, the integration can use the gateway for supported bottom-rail movements. Independent top-rail control and position verification use Bluetooth.
 
-**Tested hardware** · Testing is limited to standard bottom-up and top-down/bottom-up shades in one home with a Graber h2.1 gateway. The tested motors advertise Bluetooth names beginning with `RRBZ_`. This prefix doesn’t identify an exact model or guarantee compatibility. We haven’t tested Z-Wave-only shades. The gateway handles the Z-Wave connection.
+**Experimental community integration · 0.2.5** · [Release notes](CHANGELOG.md)
 
-**Experimental community integration · 0.2.4**  
-This is an independent project created using ChatGPT/Codex. It is not affiliated with Graber, Springs Window Fashions or Home Assistant. Clean Marketplace installation and full standalone movement control still need end-to-end validation. Keep your existing remote available.
+This independent project was developed with ChatGPT/Codex. It has no affiliation with Graber, Springs Window Fashions, Ezlo or Home Assistant. Keep your existing remote available.
+
+### What has been tested
+
+- **Ongoing home use.** The maintainer's installation controls 13 motors with 25 rails using previously enrolled devices, Bluetooth receivers and a Graber h2.1 gateway. Twelve motors are paired with the gateway. One uses Bluetooth alone. The motors advertise names beginning with `RRBZ_`. That prefix alone does not establish compatibility. Z-Wave-only shades remain untested.
+- **Fresh installation.** In a second home, a clean Marketplace install of 0.2.4 discovered eight dual-rail motors and displayed 16 cover entities in passive mode. This test did not include account linking, active reads or movement. A complete fresh install through authorized movement on 0.2.5 still needs validation.
+
+### Account linking and local control
+
+You can discover shades without signing in. **A Graber username and password alone cannot enable movement in this release.** The optional sign-in reads inventory and requires a separately authorized application profile. Gateway access and Bluetooth motor authorization are separate setup steps.
+
+We are seeking a supported way for owners to authorize both steps during setup, including Bluetooth-only shades. The goal is to keep device credentials on the owner's Home Assistant system and run daily controls locally. This repository contains no vendor application credentials. [What setup saves](docs/setup.md#what-gets-saved)
 
 <!-- ha-marketplace:exclude-start -->
 
@@ -31,6 +41,7 @@ This opens the **Graber Shades** preview in your Home Assistant instance. Review
 - Ranks available Bluetooth paths using observed performance, signal strength, capacity and recent failures. An optional local gateway can handle supported bottom-rail movements.
 - Checks positions after movement. A newer command supersedes older verification work. Failed connections can use another receiver before a command is sent.
 - Exposes signal and receiver health information, including connection history. Automatic proxy recovery is opt-in and requires compatible restart controls.
+- Tracks unresolved scheduled targets and rechecks their positions after settling. See [schedule verification](docs/schedule-recovery.md).
 
 ## Bluetooth coverage
 
@@ -53,7 +64,7 @@ Discovery can run without a cloud account. **Movement requires an authorized mot
 
 ## Install through Marketplace
 
-Home Assistant Marketplace replaced HACS in 2026.11. This experimental preview is available by link and is awaiting a clean installation test.
+Home Assistant Marketplace replaced HACS in 2026.11. Use the repository link below to install this experimental preview.
 
 1. Back up Home Assistant. Use an isolated test instance if you already have a shade controller. Never run two active controllers for the same shades.
 2. As an administrator, use the button above or open **Settings → Marketplace → Add from link**. Paste `https://github.com/BDJeff/ha-graber-shades` and select **Add**.
@@ -99,6 +110,8 @@ The outlined signal is the strongest recent sample. **Next Command** is the pred
 Open **Graber Shades → Options**. Turn on **Only Home Assistant moves my shades** if all your controls go through Home Assistant. A clean, confirmed position can then be reused without a time limit. Background checks continue. Movement, uncertainty and recovery still require verification.
 
 If you also use a remote or another app directly, leave the switch off. Choose the shortest and longest polling intervals and how long to keep a confirmed position. See [settings and upgrade notes](docs/setup.md#dashboard-options) for details. **Advanced settings** contains routing, diagnostics and receiver controls. **Proxy Recovery** shows status.
+
+**Polling intervals:** Start with the defaults. Polling too often can use up Bluetooth proxy connections and delay shade commands and position checks. If responses slow down after you shorten the intervals, increase them again.
 
 ## Automate a morning opening
 

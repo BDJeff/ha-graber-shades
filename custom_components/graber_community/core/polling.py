@@ -2,6 +2,7 @@
 import asyncio
 import time
 from .adaptive_poll import AdaptivePoll
+from .protocol import SafeExhausted
 
 async def poll_positions(controller):
     # Bound background work globally as well as by each receiver's existing
@@ -54,11 +55,21 @@ async def poll_positions(controller):
                         state = await controller.read(sid, force=True)
                     except (asyncio.CancelledError, PermissionError):
                         raise
+                    except SafeExhausted:
+                        # Cold discovery can precede every scanner or bridge.
+                        # With no path and no attempt, keep the first poll due.
+                        if not revision and not urgent() and not plan.failures and not controller.transport._candidate_rows(shade):
+                            return
+                        state = None
                     except Exception:
                         state = None
                     if generation == controller._guard(sid).generation:
                         ok = bool(state and state.get("available") and not state.get("dirty"))
                         plan.finish(started, ok=ok, urgent=urgent())
+                        if not ok and not revision and plan.failures == 1:
+                            # One cold retry at the learned failure interval,
+                            # then the normal backoff for sustained failures.
+                            plan.next_at = min(plan.next_at, plan.retry_at)
             except PermissionError:
                 return
 

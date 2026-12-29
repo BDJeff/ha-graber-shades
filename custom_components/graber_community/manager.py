@@ -4,6 +4,7 @@ import asyncio
 import time
 from copy import deepcopy
 from datetime import timedelta
+from collections import deque
 from statistics import median
 
 import probatio as vol
@@ -42,9 +43,12 @@ class Manager:
         self.lock = asyncio.Lock()
         self.sample_lock = asyncio.Lock()
         self.tasks = set()
+        self.signal_listeners = {}
+        self.signal_buffer = {}
         self.unsubscribes = []
         self.stopping = False
         self._last_seen_saved = {}
+        self.display_timers = {}
 
         self.sample_task = None
         self.position_poll_task = None
@@ -108,7 +112,28 @@ class Manager:
             await self.recovery.load()
         self.observation_store = Store(self.hass, 1, f"graber_community.{self.entry.entry_id}.receiver_observations", atomic_writes=True)
         saved_observations = await self.observation_store.async_load()
+        # Fall back to legacy inventory samples during the first upgrade.
+        if isinstance(saved_observations, dict):
+            rows = saved_observations.get("signal_samples")
+            if isinstance(rows, list):
+                for row in rows:
+                    if not isinstance(row, dict):
+                        continue
+                    sid, source = row.get("shade_id"), row.get("source")
+                    if (not isinstance(sid, str) or sid not in self.inventory["shades"]
+                            or not isinstance(source, str) or not source
+                            or (source.startswith("bridge-") and source not in self.bridges)):
+                        continue
+                    prior_signal = self.signals.get(sid, source)
+                    stamp = row.get("sample_at")
+                    if type(stamp) in (int,float) and (not prior_signal or stamp > prior_signal[1]):
+                        self.signals.restore([row])
         self.router.planner.restore(saved_observations,set(self.inventory["shades"]))
+        prior = saved_observations.get("movement_log") if isinstance(saved_observations, dict) else None
+        if isinstance(prior, list):
+            self.router.movement_log.extend(row for row in prior
+                if isinstance(row, dict) and isinstance(row.get("shade"),str)
+                and row["shade"] in self.inventory["shades"])
         if self.entry.options.get("gateway_covers"):
             from .gateway import Gateway
             self.router.gateway = Gateway(self.hass,self.entry.options["gateway_covers"])
@@ -175,7 +200,7 @@ class Manager:
         self.position_timer = async_track_time_interval(
             self.hass, self.scheduled_positions, timedelta(seconds=min(15, self.position_poll_seconds))
         )
-        self.register_services()
+        await self.register_services()
         if self.bridges and self.runtime.mode != "passive":
             self.scheduled_sample(None)
 
@@ -225,13 +250,14 @@ class Manager:
 
     @callback
     def save_observations(self):
-        self.observation_store.async_delay_save(lambda: dict(self.router.receiver_snapshot(time.time()), travel=self.runtime.travel_history.rows, moves=list(self.router.planner.events), last_commands=dict(self.router.last_command_paths)), 5)
+        self.observation_store.async_delay_save(lambda: dict(self.router.receiver_snapshot(time.time()), signal_samples=self.signals.export(), travel=self.runtime.travel_history.rows, moves=list(self.router.planner.events), bottom_acks=list(self.router.planner.acks), movement_log=list(self.router.movement_log), last_commands=dict(self.router.last_command_paths)), 5)
 
     @callback
     def scheduled_positions(self, _now):
         """Background reads require enrollment and an explicitly enabled read mode."""
         if (
             self.stopping
+            or not getattr(self.hass, "is_running", True)
             or self.runtime.mode == "passive"
             or self.position_poll_task is not None
             and not self.position_poll_task.done()
@@ -251,12 +277,22 @@ class Manager:
         async_dispatcher_send(self.hass, self.signal)
         if not hasattr(self, "runtime") or self.stopping:
             return
+        recovery = getattr(getattr(self, "schedules", None), "recovery", None)
+        if recovery and recovery.pending:
+            recovery.wake.set()
         publish_alerts(self.hass, self.entry.entry_id, self.inventory, self.runtime.alert_changes())
 
     @callback
     def discovered(self, info, _change):
         if self.stopping:
             return
+        # Use changed broadcasts before inventory throttling. Ignore startup replay.
+        if _change is not None:
+            try:
+                self.observe_motion(info)
+            except Exception:
+                # Diagnostic decoding must never interrupt inventory or control.
+                self.motion_decode_errors = getattr(self, "motion_decode_errors", 0) + 1
         # Do not write flash for every advertisement; source evidence is sampled.
         key = (info.address, info.source)
         now = time.time()
@@ -269,6 +305,55 @@ class Manager:
         self.tasks.add(task)
         task.add_done_callback(self.tasks.discard)
 
+    def observe_motion(self, info):
+        from .core.motion_observer import broadcast_positions
+        timing = self.runtime.timing
+        stamp = getattr(info, "time", None)
+        if not isinstance(stamp, (float, int)):
+            return
+        matching = [sid for sid, shade in self.inventory["shades"].items()
+                    if (shade.get("ble_address") or "").upper() == info.address.upper()]
+        if len(matching) != 1 or not self.inventory["shades"][matching[0]]["enrolled"]:
+            return
+        sid = matching[0]
+        fields = broadcast_positions(getattr(info, "raw", None),
+                                     self.inventory["shades"][sid]["rails"] == "dual")
+        if fields is not None:
+            timing.sample(sid, fields, stamp, passive=True)
+            cache = self.runtime.passive_display
+            lifetime = self.inventory["shades"][sid]["travel_seconds"]
+            previous = cache.samples.get(sid)
+            changed = cache.update(sid, fields, stamp, lifetime)
+            if cache.samples.get(sid) is not previous:
+                self.runtime.observe_idle(sid, fields, stamp)
+            if changed:
+                self.display_changed(sid)
+            gate = self.runtime.alert_progress.get(sid)
+            if gate and gate.trip and fields.get(gate.trip.rail) == gate.trip.target:
+                gate.wake.set()
+
+    def display_changed(self, sid):
+        # One timer per motor. Repeated stationary packets extend its lifetime
+        # in memory without waking the dashboard or writing HA history.
+        handle = self.display_timers.pop(sid, None)
+        if handle:
+            handle.cancel()
+        if self.stopping:
+            return
+        cache = self.runtime.passive_display
+        def expire():
+            self.display_timers.pop(sid, None)
+            if not self.stopping:
+                if cache.display(sid) is None:
+                    async_dispatcher_send(self.hass, self.signal + sid)
+                else:
+                    arm()
+        def arm():
+            delay = max(0., cache.samples[sid][2] - cache.clock())
+            self.display_timers[sid] = asyncio.get_running_loop().call_later(delay, expire)
+        arm()
+        async_dispatcher_send(self.hass, self.signal + sid)
+
     async def observe(self, info, now):
         async with self.lock:
             doc, sid = observe_ble(
@@ -280,8 +365,15 @@ class Manager:
                 rssi=info.rssi,
                 service_uuids=info.service_uuids,
             )
+            # observe_ble changes only identity fields and this one source.
+            # Keep discovery and address binding durable. RSSI belongs to the
+            # sampled signal matrix, never a new configuration revision.
             if sid:
-                await self.commit(doc)
+                old = self.inventory["shades"].get(sid)
+                new = doc["shades"][sid]
+                if (old is None or doc["shades"].keys() != self.inventory["shades"].keys()
+                        or any(old.get(key) != value for key, value in new.items() if key != "sources")):
+                    await self.commit(doc)
         if sid and self.recovery and self.runtime.mode == "control":
             self.recovery.advertisement(sid, info.source, info.rssi, now)
 
@@ -311,47 +403,80 @@ class Manager:
     def scheduled_sample(self, _now):
         if not self.stopping and (self.sample_task is None or self.sample_task.done()):
             self.sample_task = self.entry.async_create_background_task(
-                self.hass, self.sample(), "Graber signal sampling"
+                self.hass, self._collect_window(), "Graber signal sampling"
             )
             self.tasks.add(self.sample_task)
             self.sample_task.add_done_callback(self.tasks.discard)
 
     async def sample(self):
         # Configuration, service and timer requests share one listening window.
+        if not self.stopping:
+            self.scheduled_sample(None)
+            await asyncio.shield(self.sample_task)
+        return self.proxy_status()
+
+    async def _collect_window(self):
         async with self.sample_lock:
-            if self.stopping:
-                return self.proxy_status()
-            return await self._sample()
+            if not self.stopping:
+                await self._sample()
+
+    def _clear_signals(self):
+        for _, unsubscribe in self.signal_listeners.values():
+            unsubscribe()
+        self.signal_listeners.clear()
+        self.signal_buffer.clear()
+
+    def _listen_signals(self):
+        """Keep one listener per bound address, without a write per packet."""
+        wanted = {sid: shade["ble_address"] for sid, shade in self.inventory["shades"].items()
+                  if shade["ble_address"]}
+        for sid, (mac, unsubscribe) in list(self.signal_listeners.items()):
+            if wanted.get(sid) != mac:
+                unsubscribe()
+                del self.signal_listeners[sid]
+                for key in list(self.signal_buffer):
+                    if key[0] == sid:
+                        del self.signal_buffer[key]
+        for sid, mac in wanted.items():
+            if sid in self.signal_listeners:
+                continue
+
+            def receive(info, motor=sid, address=mac):
+                if self.stopping or self.inventory["shades"].get(motor, {}).get("ble_address") != address:
+                    return
+                if type(info.rssi) is not int or not -127 <= info.rssi < 0:
+                    return
+                now = time.time()
+                mono = time.monotonic()
+                observed = getattr(info, "time", mono)
+                if type(observed) not in (float, int):
+                    return
+                age = mono - observed
+                if not -0.001 <= age < self.signals.max_age:
+                    return
+                stamp = now - max(0., age)
+                key = motor, info.source
+                rows = self.signal_buffer.get(key)
+                if rows is None:
+                    rows = self.signal_buffer[key] = deque(maxlen=31)
+                if not rows or stamp > rows[-1][1]:
+                    rows.append((info.rssi, stamp))
+
+            self.signal_listeners[sid] = (mac, bluetooth.async_register_advertisement_callback(
+                self.hass, receive, mac))
 
     async def _sample(self):
-        """Listen to fresh advertisements only. Do not connect, ping or move motors."""
-        samples, unsubs = {}, []
+        """Publish recent per-receiver medians; never connect to a motor."""
+        samples = {}
         network_task = None
         interrupted = False
         self.sample_status["state"] = "sampling"
         self.changed()
-
-        def receive(sid, info):
-            if self.stopping:
-                return
-            if type(info.rssi) is int and -127 <= info.rssi < 0:
-                samples.setdefault((sid, info.source), []).append((info.rssi, time.time()))
-
+        self._listen_signals()
         try:
             if getattr(self, "bridges", None) and self.runtime.mode != "passive":
                 network_task = asyncio.create_task(self.provider.sample(
                     lambda source: self.settings.get(source+"/participating")))
-            for sid, shade in self.inventory["shades"].items():
-                if shade["ble_address"]:
-
-                    def callback_for(info, _sid=sid):
-                        receive(_sid, info)
-
-                    unsubs.append(
-                        bluetooth.async_register_advertisement_callback(
-                            self.hass, callback_for, shade["ble_address"]
-                        )
-                    )
             for _ in range(self.entry.options.get("signal_window_seconds", 20) * 2):
                 await asyncio.sleep(0.5)
                 if self.stopping:
@@ -363,34 +488,38 @@ class Manager:
             if network_task and not network_task.done():
                 network_task.cancel()
                 await asyncio.gather(network_task, return_exceptions=True)
-            for unsubscribe in unsubs:
-                unsubscribe()
+            if self.stopping:
+                self._clear_signals()
         if interrupted:
             self.sample_status["state"] = "stopped"
         else:
-            async with self.lock:
-                doc = deepcopy(self.inventory)
-                for (sid, source), values in samples.items():
-                    signal, at = (
-                        int(median(v[0] for v in values)),
-                        max(v[1] for v in values),
-                    )
-                    if sid not in doc["shades"] or not 0 <= time.time() - at <= self.signals.max_age:
-                        continue
-                    self.signals.remember(sid, source, signal, at)
-                    doc["shades"][sid]["sources"][f"signal:{source}"] = {
-                        "rssi": signal,
-                        "seen_at": at,
-                    }
-                if samples:
-                    await self.commit(doc)
+            updated = False
+            now = time.time()
+            for key, rows in self.signal_buffer.items():
+                mac = self.inventory["shades"].get(key[0], {}).get("ble_address")
+                if self.signal_listeners[key[0]][0] != mac:
+                    continue
+                fresh = [pair for pair in rows if 0 <= now - pair[1] < self.signals.max_age]
+                if fresh:
+                    samples[key] = fresh
+            self.signal_buffer.clear()
+            for (sid, source), values in samples.items():
+                at = max(stamp for _, stamp in values)
+                if sid not in self.inventory["shades"] or not 0 <= time.time() - at <= self.signals.max_age:
+                    continue
+                previous = self.signals.get(sid, source)
+                if previous and previous[1] >= at:
+                    continue
+                self.signals.remember(sid, source, int(median(v[0] for v in values)), at)
+                updated = True
+            if updated:
+                self.save_observations()
             self.sample_status = {
                 "state": "completed",
                 "last_completed_at": time.time(),
                 "sample_pairs": len(samples),
             }
         self.changed()
-        return self.proxy_status()
 
     def _matrix(self,receivers,choices):
         motors = []
@@ -418,6 +547,9 @@ class Manager:
             receivers[source] = {"name": bridge.name, "connected_to_ha": bridge.online,
                                  "transport_status": getattr(bridge, "link_state", "unverified"),
                                  "last_check": getattr(bridge, "last_check", 0),
+                                 "scan_status": getattr(bridge, "scan_status", "unknown"),
+                                 "last_scan_error": getattr(bridge, "last_scan_error", None),
+                                 "last_scan_success": getattr(bridge, "last_scan_success", None),
                                  "last_error": getattr(bridge, "last_error", None),
                                  "capacity": bridge.capacity}
         for source, item in self.router.status().items():
@@ -438,6 +570,12 @@ class Manager:
             "interval_seconds": self.signals.interval,
             "window_seconds": self.entry.options.get("signal_window_seconds", 20),
             "sampling": dict(self.sample_status),
+            "position_read_counts": dict(self.runtime.position_reads.counts),
+            "motion_timing": self.runtime.timing.report(),
+            "passive_comparison": self.runtime.passive_display.report(),
+            "recent_movement_routes": list(self.router.movement_log)[-len(self.inventory["shades"]):],
+            "schedule_recovery_pending": len(self.schedules.recovery.pending) if hasattr(self, "schedules") and self.schedules.recovery else None,
+            "motion_decode_errors": getattr(self, "motion_decode_errors", 0),
             "receivers": receivers,
             "samples": self.signals.export(),
             "last_command_paths": {sid: dict(row) for sid, row in self.router.last_command_paths.items()},
@@ -446,6 +584,10 @@ class Manager:
 
     async def stop(self):
         self.stopping = True
+        self._clear_signals()
+        for handle in self.display_timers.values():
+            handle.cancel()
+        self.display_timers.clear()
         if hasattr(self,"schedules"):
             await self.schedules.stop()
         if self.runtime.goals:
@@ -550,7 +692,7 @@ class Manager:
             doc = reconcile(doc, saved)
         return {"dashboard": doc, "omitted_shade_ids": omitted}
 
-    def register_services(self):
+    async def register_services(self):
         check_permissions = register_batch(self, DOMAIN)
         from .schedules import Schedules
         def dispatch(rows,call):
@@ -566,6 +708,11 @@ class Manager:
             return primary,current,travel
         self.schedules=Schedules(self.hass,DOMAIN,self.entity_map,dispatch,
                                  profiles=self.entry.data.get("routine_profiles"))
+        from .schedule_recovery import ScheduleRecovery
+        store = Store(self.hass, 1, f"{DOMAIN}.{self.entry.entry_id}.schedule_recovery", atomic_writes=True)
+        self.schedules.recovery = ScheduleRecovery(self.schedules, self.runtime, store,
+                                                   self.position_poll_seconds)
+        await self.schedules.recovery.start()
         self.schedules.register()
         async def refresh(call):
             await self.runtime.read(call.data["shade_id"])
@@ -605,10 +752,7 @@ class Manager:
             )
 
         async def sample_signals(call):
-            if self.sample_task is not None and not self.sample_task.done():
-                return await asyncio.shield(self.sample_task)
-            self.scheduled_sample(None)
-            return await asyncio.shield(self.sample_task)
+            return await self.sample()
 
         self.hass.services.async_register(
             DOMAIN,

@@ -17,6 +17,56 @@ def budget(policy, sid, source, alternatives=True, *, load=None):
     return min(original, ceiling)
 
 
+def verification_budget(policy, sid, source, load, candidates, *, progressing=False):
+    """Bound a verification GET while other live paths remain.
+
+    Use completed read latency, including the remote radio and both rails,
+    rather than the HTTP connect time. Never cut short the last option.
+    """
+    now = policy.clock()
+
+    def reads(src):
+        return [e for e in policy.history.get((sid, src), ())
+                if 0 <= now - e["at"] <= policy.window and e["read"]]
+
+    rows = reads(source)
+    wins = [e["elapsed"] for e in rows if e["ok"] and e.get("elapsed")
+            and e.get("load", 1) == load]
+    # Once the motor has demonstrated progress, avoid spending the
+    # verification window on a sequence of cold routes. Require repeated
+    # completed reads on this motor at this load, and a live spare.
+    motor = []
+    if progressing:
+        motor = [e["elapsed"] for (key, src) in policy.history if key == sid
+                 for e in reads(src) if e["ok"] and e.get("elapsed")
+                 and e.get("load", 1) == load]
+    if not wins and len(motor) < 2:
+        return None
+    for row in candidates:
+        other = row["source"]
+        age = row.get("sample_age")
+        if (other == source or not row.get("available")
+                or age is None or not 0 <= age <= policy.signal_interval * 2
+                or row.get("rssi") is None or not -127 <= row["rssi"] < 0
+                or not policy.allowed(other, False) or policy.remaining(sid, other)
+                or policy.breaker.state(other) != "normal"):
+            continue
+        past = reads(other)
+        if past and not past[-1]["ok"]:
+            continue
+        if len(motor) >= 2:
+            if len(wins) >= 2:
+                return policy.deadline([], wins, warmup=False)
+            # Use the existing cold-start floor and protect slower
+            # successes. A new receiver may need longer than the median.
+            return max(policy.deadline([], [], warmup=True),
+                       policy.deadline([], motor, warmup=False))
+        if past and wins:
+            # Preserve the normal warm-up floor for sparse histories.
+            return policy.deadline([], wins, warmup=True)
+    return None
+
+
 def movement_budget(policy, sid, source, load, initial, candidates):
     """Borrow timing across loads only for a proven, reversible first attempt."""
     if initial <= 5:
@@ -90,6 +140,7 @@ class Planner:
     def __init__(self, policy, clock=time):
         self.policy, self.clock = policy, clock
         self.events = deque(maxlen=512)
+        self.acks = deque(maxlen=512)
         self.last = {}
         # Scheduled movements are sparse. Keep a weekly cycle while live
         # queue, signal, and outage evidence retains its short radio window.
@@ -114,6 +165,14 @@ class Planner:
     def restore(self, data, motors):
         if not isinstance(data, dict):
             return
+        saved = data.get("bottom_acks")
+        if isinstance(saved, list):
+            for e in saved[-self.acks.maxlen:]:
+                if (isinstance(e, list) and len(e) == 4 and isinstance(e[0], str)
+                        and e[0] in motors and isinstance(e[1], str) and e[1]
+                        and all(type(x) in (float, int) and math.isfinite(x) for x in e[2:])
+                        and e[2] > 0 and 0 <= self.clock() - e[3] <= self.window):
+                    self.acks.append(e)
         for e in data.get("moves", []) or []:
             if (isinstance(e, list) and len(e)==6 and all(isinstance(x,str) for x in e[:3])
                     and e[0] in motors and e[1] in ("bottom","top") and type(e[3]) is bool
@@ -128,41 +187,57 @@ class Planner:
         if confirmed:
             self.last.setdefault(sid, {})[rail] = source
 
-    def choices(self, sid, rows, gateway, travel, busy=False, excluded=()):
-        """Compare the best currently dispatchable radio with the gateway.
+    def acknowledge(self, sid, source, seconds):
+        """Service time only. Verification separately records success or failure."""
+        if math.isfinite(seconds) and seconds > 0:
+            self.acks.append([sid, source, seconds, self.clock()])
 
-        Use measured read cost for verification and shrink sparse command
-        outcomes toward the cost of travel and establishing a link.
-        """
+    def dispatch_cost(self, sid, source, prior, probability):
+        """Estimate seconds per successful bottom command, excluding travel."""
+        now = self.clock()
+        samples = [secs for motor, path, secs, at in self.acks
+                   if motor == sid and path == source and 0 <= now-at <= self.window]
+        service = median(samples) if samples else prior
+        wins, attempts, loss = probability, 1., 0.
+        latest = None
+        for motor, rail, path, ok, seconds, at in self.events:
+            age = now - at
+            if motor != sid or rail != "bottom" or path != source or not 0 <= age < self.window:
+                continue
+            weight = 1 - age/self.window
+            attempts += weight
+            wins += weight * ok
+            if not ok:
+                # A fast receipt cannot hide a path that fails to deliver.
+                loss += weight * max(prior, service)
+            if latest is None or at >= latest[0]:
+                latest = at, ok
+        chance = wins / attempts
+        proven = bool(latest and latest[1] and wins > attempts - wins)
+        # Until the first confirmed delivery or after a miss, a quick hub
+        # receipt alone must not outrank a working radio on speed.
+        if source == GATEWAY and not proven:
+            service = max(service, prior)
+        return (service * attempts + loss) / max(.01, wins), chance, service, proven
+
+    def choices(self, sid, rows, gateway, travel, busy=False, excluded=()):
+        """Rank by availability, command latency and confirmed outcomes."""
         rows = [r for r in rows if r["source"] not in excluded and
-                (r.get("available",True) or r.get("queueable"))]
-        ordered = self.policy.order(sid, rows, explore=False)
-        radio = next(iter(ordered), None)
+                (r.get("available", True) or r.get("queueable"))]
+        radio = next(iter(self.policy.order(sid, rows, explore=False)), None)
         if not gateway or GATEWAY in excluded:
             return radio, radio
         if radio is None:
             return GATEWAY, None
-        row = next(r for r in rows if r["source"]==radio)
+        row = next(r for r in rows if r["source"] == radio)
         health = self.policy.routing_health(sid, radio)
-        read = health["mean_seconds"] or budget(self.policy,sid,radio)
-        queue = row.get("queue_seconds") or 0.
-        def cost(source):
-            gateway_path = source == GATEWAY
-            wait = (read if busy else 0.) if gateway_path else queue + health["cooldown_seconds"]
-            base = travel + read
-            probability = .5 if gateway_path else health["success_probability"]
-            duration, wins = base, probability
-            for motor, rail, path, ok, seconds, at in self.events:
-                age = self.clock()-at
-                if motor!=sid or rail!="bottom" or not 0<=age<=self.window:
-                    continue
-                w = 1-age/self.window
-                if path!=source:
-                    continue
-                wins += w*ok
-                duration += w*(seconds if ok else max(base,seconds))
-            return wait + duration/max(.01,wins)
-        return min((radio,GATEWAY), key=cost), radio
+        prior = health["mean_seconds"] or budget(self.policy, sid, radio)
+        ble = self.dispatch_cost(sid, radio, prior, health["success_probability"])[0]
+        ble += (row.get("queue_seconds") or 0.) + health["cooldown_seconds"]
+        hub, _, service, _ = self.dispatch_cost(sid, GATEWAY, prior, .5)
+        if busy:
+            hub += service
+        return (GATEWAY if hub < ble else radio), radio
 
     def matrix(self, motors, labels, samples):
         shades = []

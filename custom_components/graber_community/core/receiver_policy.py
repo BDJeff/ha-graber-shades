@@ -4,6 +4,7 @@ Common bounds limit memory, stalled connections and read-only exploration.
 Room, motor, receiver name/address and host preferences never affect ranking.
 """
 from collections import deque
+from .allocation import diversion_cost
 import math
 import statistics
 import time
@@ -35,6 +36,7 @@ class ReceiverPolicy:
         self.routes = {}
         self.route_limit = max(self.window, min(7 * 86400, max(8, self.max_outcomes * 4) * self.window))
         self.planned_probes = {}
+        self.sample = lambda motor, source: None
         self.checking = set()
         from .breaker import CircuitBreaker
         self.breaker = CircuitBreaker(self)
@@ -124,7 +126,7 @@ class ReceiverPolicy:
         return old
 
     def _observe(self, shade, source, ok, *, elapsed=None, connect_seconds=None,
-                 read=False, timed_out=False, connection_established=None, fallback=False, load=1, setup_failure=False):
+                 read=False, timed_out=False, connection_established=None, fallback=False, load=1, setup_failure=False, probe=False):
         self._trim()
         now = self.clock()
         if read and (source != self.active.get(shade) or source == self.planned_probes.get(shade)):
@@ -139,6 +141,14 @@ class ReceiverPolicy:
         events.append(event)
         if setup_failure and not read and not ok:
             event["setup_failure"] = True
+        if read:
+            from .path_reference import assess, signal
+            sample = self.sample(shade, source)
+            if sample and signal(sample[0]) and 0 <= now-sample[1] <= self.signal_interval:
+                event["rssi"] = sample[0]
+            if probe:
+                event["probe"] = True
+            assess(self, shade, source, event)
         self._remember_route(key, event)
         self.breaker.observe(source, shade, event)
         if event.get("setup_failure"):
@@ -168,7 +178,7 @@ class ReceiverPolicy:
         rows = [(e, sid) for (sid, src), events in self.history.items() if src == source
                 for e in events if 0 <= now-e['at'] <= self.window]
         last_good = max((e['at'] for e, _ in rows if e['ok'] or e.get('connection_established')), default=-math.inf)
-        failed = [(e, sid) for e, sid in rows if e['at'] > last_good and not e['ok']
+        failed = [(e, sid) for e, sid in rows if e['at'] > last_good and not e['ok'] and not e.get('path_only')
                   and not e.get('connection_established') and (e.get('timed_out') or e.get('connect_seconds') is not None)]
         # Require a cross-motor streak and independent evidence the motors are reachable.
         if len(failed) < 4 or len({sid for _, sid in failed}) < 2:
@@ -341,6 +351,37 @@ class ReceiverPolicy:
         if not rows: return []
         evidence = self._route_evidence(shade)
         health = {s: self.routing_health(shade, s, evidence) for s in rows}
+        # A sparse poll window can contain only a single miss. Compare the
+        # established link using decayed pair evidence, including the miss,
+        # without relaxing receiver health, cooldowns or fallback eligibility.
+        scale, paths = evidence
+        for src, recent in health.items():
+            if (recent["ranking_group"] == 0 or recent["cooldown_seconds"]
+                    or (recent["ranking_group"] == 2 and recent["failures"] != 1)
+                    or self.breaker.state(src) != "normal"
+                    or self.outage(src) is not None):
+                continue
+            history = [e for e in self.routes.get((shade, src), ())
+                       if 0 <= self.clock()-e["at"] <= self.route_limit]
+            if len(history) < 2 or not (history[-1]["ok"] or history[-2]["ok"]):
+                continue
+            # Let the same motor's demonstrated sampling cadence determine
+            # the memory length. Grow sublinearly so dense bursts age out.
+            times = [e["at"] for e in history if e["read"] and e["ok"]]
+            gaps = [b-a for a,b in zip(times,times[1:]) if b>a]
+            if not gaps:
+                continue
+            cadence = statistics.median(gaps[-math.ceil(math.sqrt(len(gaps))):])
+            memory = min(self.route_limit / 4, max(scale, cadence * math.sqrt(len(times))))
+            if self.clock() - history[-1]["at"] > memory:
+                continue
+            prior = self._score(shade, src, history, memory, paths.values(), historical=True)
+            # Require more than one effective win beyond the weighted failures.
+            weight = prior["effective_samples"]
+            margin = (2 * prior["success_probability"] - 1) * (weight + 2)
+            if margin > 1:
+                prior["ranking_group"] = 0
+                health[src] = prior
         def ready(s):
             return not health[s]['cooldown_seconds'] and (rows[s].get('available', True) is not False or rows[s].get('queueable', False))
         signals = [r['rssi'] for r in rows.values() if number(r.get('rssi')) and -127<=r['rssi']<0]
@@ -431,9 +472,14 @@ class ReceiverPolicy:
                     # completion cost before signal strength within its evidence
                     # group. An unproven receiver does not displace a working
                     # route merely because it currently has no work.
+                    preferred = min(frontier, key=radio_rank)
                     def completion(s):
                         service = health[s]['expected_seconds']
-                        return queue_delay(s)+(service if service is not None else self.connect_timeout(shade,s))
+                        cost = service if service is not None else self.connect_timeout(shade,s)
+                        if not read and s != preferred:
+                            cost = diversion_cost(cost, health[s], rows[s],
+                                health[preferred], rows[preferred], self.signal_interval)
+                        return queue_delay(s) + cost
                     selected = min(frontier,key=lambda s:(completion(s),radio_rank(s)))
                 else:
                     selected = min(frontier,key=radio_rank)
@@ -453,7 +499,55 @@ class ReceiverPolicy:
             if degraded and not read and self.proven_movement(src,rows[src],health[src]):
                 degraded = False
             return self.outage(src) is not None, degraded
-        return sorted(ordered, key=penalty)
+        ordered = sorted(ordered, key=penalty)
+        if not read and len(ordered) > 1:
+            self._avoid_slow_failure(shade, ordered, rows, health, queue_delay)
+        return ordered
+
+    def _avoid_slow_failure(self, shade, ordered, rows, health, queue_delay):
+        """Prefer a proven alternative when its wait fits within observed losses."""
+        now = self.clock()
+
+        def loss(src):
+            # Only the current window. Each subsequent success halves
+            # the weight of earlier failures, including pre-write GATT stalls.
+            weight = 1.
+            for event in reversed(self.history.get((shade, src), ())):
+                age = now - event["at"]
+                if not 0 <= age < self.window:
+                    continue
+                if not event["ok"]:
+                    return weight * (1 - age / self.window) * (event.get("elapsed") or 0.)
+                weight *= .5
+            return 0.
+
+        first = ordered[0]
+        risk = loss(first)
+        if not risk or not health[first]["successes"]:
+            return
+        # Compare with the cost of losing another attempt. Do not promote
+        # unknown links, stale signals, blocked receivers or speculative capacity.
+        best = queue_delay(first) + risk
+        chosen = first
+        for src in ordered[1:]:
+            row = rows[src]
+            age = row.get("sample_age")
+            if (not (row.get("available") or row.get("queueable"))
+                    or not number(age) or not 0 <= age <= 2 * self.signal_interval
+                    or not number(row.get("rssi")) or not -127 <= row["rssi"] < 0
+                    or self.breaker.state(src) != "normal"
+                    or not self.proven_movement(src, row, health[src])):
+                continue
+            wins = [e["elapsed"] for e in self.history.get((shade, src), ())
+                    if 0 <= now - e["at"] < self.window and e["ok"] and e.get("elapsed")]
+            if not wins:
+                continue
+            cost = queue_delay(src) + statistics.median(wins) + loss(src)
+            if cost < best:
+                best, chosen = cost, src
+        if chosen != first:
+            ordered.remove(chosen)
+            ordered.insert(0, chosen)
 
     def probe_source(self, shade, candidates):
         """Choose one due read-only experiment AFTER demand work has succeeded."""
@@ -613,4 +707,11 @@ class ReceiverPolicy:
             if e.get("setup_failure") is True and not (event["read"] or event["ok"]):
                 event["setup_failure"] = True
             event['at'] = now-(wall-e['at'])
+            from .path_reference import signal
+            if signal(e.get("rssi")):
+                event["rssi"] = e["rssi"]
+            if e.get("path_only") is True and event["read"] and not event["ok"]:
+                event["path_only"] = True
+            if e.get("probe") is True and event["read"]:
+                event["probe"] = True
             yield key, event
